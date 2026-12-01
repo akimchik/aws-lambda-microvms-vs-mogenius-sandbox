@@ -214,12 +214,20 @@ jobs:
           su - debianuser -c "cd '$PWD' && ./k8s-agent-sandbox/scripts/test_multios_bootstrap.sh"
 
   # ============================================================================
-  # Live E2E Cluster Boot: Ubuntu x86_64 (Real 2-Node Minikube + kindnet + CoreDNS + gVisor)
+  # Live E2E Cluster Boot: Linux x86_64 & aarch64 (Real 2-Node Minikube + kindnet + CoreDNS + gVisor)
   # ============================================================================
-  e2e-minikube-ubuntu-x86_64:
-    name: "Live E2E Cluster Boot: Ubuntu x86_64 (Stages 0-3: Minikube 2-Node + kindnet + CoreDNS + gVisor)"
-    runs-on: ubuntu-latest
+  e2e-minikube-linux:
+    name: "Live E2E Cluster Boot: ${{ matrix.name }} (Stages 0-3: Minikube 2-Node + kindnet + CoreDNS + gVisor)"
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Ubuntu x86_64"
+            os: ubuntu-latest
+          - name: "Ubuntu aarch64"
+            os: ubuntu-24.04-arm
     steps:
       - name: Checkout Codebase
         uses: actions/checkout@v4

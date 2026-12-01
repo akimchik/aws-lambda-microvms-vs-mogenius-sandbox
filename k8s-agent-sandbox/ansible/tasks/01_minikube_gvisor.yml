@@ -363,7 +363,7 @@
       TARGET_PAUSE_IMAGE='{{ k8s_pause_image | default("registry.k8s.io/pause:3.10") }}'
       minikube cp /tmp/reconcile_containerd.sh minikube:/tmp/reconcile_containerd.sh
       rm -f /tmp/reconcile_containerd.sh
-      minikube ssh "PAUSE_IMAGE='${TARGET_PAUSE_IMAGE}' bash /tmp/reconcile_containerd.sh && rm -f /tmp/reconcile_containerd.sh"
+      minikube ssh "PAUSE_IMAGE='${TARGET_PAUSE_IMAGE}' bash /tmp/reconcile_containerd.sh && sudo rm -f /tmp/reconcile_containerd.sh"
     fi
 
     if ! kubectl get runtimeclass gvisor >/dev/null 2>&1; then
