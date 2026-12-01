@@ -60,6 +60,12 @@
     if ! kubectl get node {{ minikube_worker_node }} >/dev/null 2>&1; then
       minikube node add --worker=true
     fi
+    for attempt in $(seq 1 15); do
+      if minikube ssh -n {{ minikube_worker_node }} true >/dev/null 2>&1; then
+        break
+      fi
+      sleep 2
+    done
     kubectl label node {{ minikube_worker_node }} dedicated=testkube node-role.kubernetes.io/worker=testkube --overwrite >/dev/null
     kubectl taint node {{ minikube_worker_node }} dedicated=testkube:NoSchedule --overwrite >/dev/null 2>&1 || true
 
@@ -73,15 +79,28 @@
       local node="$1"
       local host_resolv="${HOST_RESOLV_CONF:-/etc/resolv.conf}"
       local fallback_dns="${MINIKUBE_FALLBACK_DNS:-{{ (k8s_node_dns_fallback_servers | default(['8.8.8.8', '1.1.1.1'])) | join(' ') }}}"
+      local need_reconcile=0
       if [ -n "${DNS_PROBE_CMD:-}" ]; then
-        if sh -c "${DNS_PROBE_CMD}" >/dev/null 2>&1; then
-          return 0
+        if ! sh -c "${DNS_PROBE_CMD}" >/dev/null 2>&1; then
+          need_reconcile=1
+        fi
+        if [ -n "${DEAD_GATEWAY_IP:-}" ] && [ -n "${NODE_RESOLV_CONF:-}" ] && grep -qE "^nameserver[[:space:]]+${DEAD_GATEWAY_IP}([[:space:]]|\$)" "${NODE_RESOLV_CONF}" 2>/dev/null; then
+          need_reconcile=1
         fi
       else
-        if minikube ssh -n "$node" "getent hosts registry-1.docker.io >/dev/null 2>&1"; then
-          return 0
+        local node_resolv node_gw
+        node_resolv=$(minikube ssh -n "$node" "cat /etc/resolv.conf 2>/dev/null" | tr -d '\r' || true)
+        node_gw=$(minikube ssh -n "$node" "ip route 2>/dev/null | awk '/^default/ {print \$3; exit}'" | tr -d '\r' || true)
+        if ! minikube ssh -n "$node" "getent hosts registry-1.docker.io >/dev/null 2>&1"; then
+          need_reconcile=1
+        elif [ -n "$node_gw" ] && printf '%s\n' "$node_resolv" | grep -qE "^nameserver[[:space:]]+${node_gw}([[:space:]]|\$)"; then
+          if command -v ss >/dev/null 2>&1 && ! ss -lun 2>/dev/null | awk '{print $5}' | grep -qE "(^0\.0\.0\.0:53\$|^\*:53\$|^${node_gw}:53\$)"; then
+            need_reconcile=1
+          fi
         fi
       fi
+      [ "$need_reconcile" -eq 0 ] && return 0
+
       local upstream_ips
       upstream_ips=$(awk '/^nameserver[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+([[:space:]]|$)/ {ip=$2; if (ip !~ /^127\./ && ip != "0.0.0.0") print ip}' "$host_resolv" 2>/dev/null | head -n 3 || true)
       if [ -z "$upstream_ips" ]; then
@@ -96,7 +115,10 @@
       if [ -n "${NODE_RESOLV_CONF:-}" ]; then
         printf '%s\n' "$resolv_content" | tee "${NODE_RESOLV_CONF}" >/dev/null
       else
-        printf '%s\n' "$resolv_content" | minikube ssh -n "$node" "sudo tee /etc/resolv.conf >/dev/null"
+        local resolv_b64
+        resolv_b64=$(printf '%s\n' "$resolv_content" | base64 | tr -d '\r\n')
+        minikube ssh -n "$node" "echo '${resolv_b64}' | base64 -d | sudo tee /etc/resolv.conf >/dev/null && sudo systemctl restart containerd >/dev/null 2>&1 || sudo systemctl restart containerd >/dev/null 2>&1 || true"
+        minikube ssh -n "$node" "cat /etc/resolv.conf 2>/dev/null" | grep -q "nameserver "
       fi
       DNS_RECONCILED=1
     }
@@ -104,8 +126,8 @@
 
     DNS_RECONCILED=0
     if [ -z "${MINIKUBE_DNS_TEST_MODE:-}" ]; then
-      for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
-        reconcile_node_dns "$node" || true
+      for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+        reconcile_node_dns "$node"
       done
       if [ "$DNS_RECONCILED" -eq 1 ]; then
         for broken_pod in $(kubectl -n kube-system get pods --no-headers 2>/dev/null | awk '/ImagePullBackOff|ErrImagePull/ {print $1}'); do
@@ -137,6 +159,15 @@
   ansible.builtin.shell: |
     set -euo pipefail
     for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+      node_resolv=$(minikube ssh -n "$node" "cat /etc/resolv.conf 2>/dev/null" | tr -d '\r' || true)
+      node_gw=$(minikube ssh -n "$node" "ip route 2>/dev/null | awk '/^default/ {print \$3; exit}'" | tr -d '\r' || true)
+      if [ -n "$node_gw" ] && printf '%s\n' "$node_resolv" | grep -qE "^nameserver[[:space:]]+${node_gw}([[:space:]]|\$)"; then
+        if command -v ss >/dev/null 2>&1 && ! ss -lun 2>/dev/null | awk '{print $5}' | grep -qE "(^0\.0\.0\.0:53\$|^\*:53\$|^${node_gw}:53\$)"; then
+          echo "[STAGE 2 BLOCKED] Minikube node '${node}' /etc/resolv.conf still points to dead gateway '${node_gw}:53' (no host DNS listener)." >&2
+          printf '%s\n' "$node_resolv" >&2
+          exit 1
+        fi
+      fi
       if ! minikube ssh -n "$node" "getent hosts registry-1.docker.io >/dev/null 2>&1"; then
         echo "[STAGE 2 BLOCKED] Minikube node '${node}' cannot resolve 'registry-1.docker.io'." >&2
         minikube ssh -n "$node" "cat /etc/resolv.conf 2>&1 || true" >&2 || true

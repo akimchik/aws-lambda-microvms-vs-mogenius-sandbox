@@ -834,10 +834,23 @@ EOF
     echo "nameserver 192.168.49.1" > "${DNS_DIR}/node_c.conf"
     NODE_RESOLV_CONF="${DNS_DIR}/node_c.conf"
     DNS_PROBE_CMD="true"
+    DEAD_GATEWAY_IP=""
     DNS_RECONCILED=0
     reconcile_node_dns minikube
     [ "$DNS_RECONCILED" -eq 0 ] && \
-    grep -q '^nameserver 192\.168\.49\.1$' "$NODE_RESOLV_CONF"
+    grep -q '^nameserver 192\.168\.49\.1$' "$NODE_RESOLV_CONF" && \
+
+    # Case D: Even if glibc DNS_PROBE_CMD passes, dead gateway IP in node resolv.conf triggers reconciliation
+    echo "nameserver 192.168.49.1" > "${DNS_DIR}/node_d.conf"
+    HOST_RESOLV_CONF="${DNS_DIR}/host_a.conf"
+    NODE_RESOLV_CONF="${DNS_DIR}/node_d.conf"
+    DNS_PROBE_CMD="true"
+    DEAD_GATEWAY_IP="192.168.49.1"
+    DNS_RECONCILED=0
+    reconcile_node_dns minikube-m02
+    [ "$DNS_RECONCILED" -eq 1 ] && \
+    grep -q '^nameserver 8\.8\.8\.8$' "$NODE_RESOLV_CONF" && \
+    ! grep -q '192\.168\.49\.1' "$NODE_RESOLV_CONF"
 ) && assert_test "tasks/01_minikube_gvisor.yml: Live MINIKUBE_DNS_RECONCILE fixes dead 192.168.49.1:53 DNS with host/fallback upstreams and stays idempotent" 0 || \
     assert_test "tasks/01_minikube_gvisor.yml: Live MINIKUBE_DNS_RECONCILE failed" 1
 
@@ -849,6 +862,9 @@ if grep -q 'k8s_firewall_mode: "configure"' "${K8S_DIR}/ansible/group_vars/all.y
    grep -q 'zone: trusted' "${K8S_DIR}/ansible/tasks/00_host_prep_linux_network.yml" && \
    grep -q 'masquerade: true' "${K8S_DIR}/ansible/tasks/00_host_prep_linux_network.yml" && \
    grep -q 'notify: Restart Docker daemon' "${K8S_DIR}/ansible/tasks/00_host_prep_linux_network.yml" && \
+   grep -q 'Check if /etc/docker directory exists' "${K8S_DIR}/ansible/tasks/00_host_prep_rocky.yml" && \
+   grep -q 'base64 -d | sudo tee /etc/resolv.conf' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
+   grep -q 'systemctl restart containerd' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
    grep -q 'registry-1.docker.io' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
    grep -q 'rollout status daemonset/kindnet' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
    grep -q 'rollout status deployment/coredns' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml"; then
@@ -1133,7 +1149,14 @@ fi
 #!/bin/sh
 echo "docker staff"
 EOF
-    chmod +x "${MOCK_ALL_TOOLS_DIR}/id"
+    cat << 'EOF' > "${MOCK_ALL_TOOLS_DIR}/systemctl"
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "${MOCK_ALL_TOOLS_DIR}/id" "${MOCK_ALL_TOOLS_DIR}/systemctl"
+    OS_RELEASE_FILE=/dev/null
+    DOCKER_DAEMON_JSON=/dev/null
+    NM_CNI_CONF=/dev/null
     PATH="${MOCK_ALL_TOOLS_DIR}:${PATH}"
     if host_needs_privilege; then
         exit 1

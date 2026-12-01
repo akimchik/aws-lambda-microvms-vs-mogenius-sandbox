@@ -408,16 +408,13 @@
     - not (user_in_docker_group_rocky | bool)
   tags: [preflight, host-prep]
 
-- name: "[0/8 Rocky EL10+] Ensure /etc/docker directory exists"
-  ansible.builtin.file:
+- name: "[0/8 Rocky EL10+] Check if /etc/docker directory exists"
+  ansible.builtin.stat:
     path: /etc/docker
-    state: directory
-    mode: "0755"
-  become: "{{ ansible_facts['user_id'] != 'root' }}"
-  when:
-    - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
-    - not (dry_run_mode | bool)
-  tags: [preflight, host-prep]
+  register: docker_dir_stat_rocky
+  check_mode: false
+  when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+  tags: [always, preflight, host-prep]
 
 - name: "[0/8 Rocky EL10+] Check if /etc/docker/daemon.json exists"
   ansible.builtin.stat:
@@ -427,15 +424,14 @@
   when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
   tags: [always, preflight, host-prep]
 
-- name: "[0/8 Rocky EL10+] Read existing /etc/docker/daemon.json to preserve user keys"
+- name: "[0/8 Rocky EL10+] Read existing /etc/docker/daemon.json without sudo"
   ansible.builtin.slurp:
     src: /etc/docker/daemon.json
   register: docker_daemon_json_raw_rocky
-  become: "{{ ansible_facts['user_id'] != 'root' }}"
+  failed_when: false
   check_mode: false
   when:
     - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
-    - not (dry_run_mode | bool)
     - docker_daemon_json_stat_rocky.stat.exists | default(false)
   tags: [always, preflight, host-prep]
 
@@ -450,6 +446,18 @@
   when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
   tags: [always, preflight, host-prep]
 
+- name: "[0/8 Rocky EL10+] Ensure /etc/docker directory exists"
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    mode: "0755"
+  become: "{{ ansible_facts['user_id'] != 'root' }}"
+  when:
+    - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+    - not (dry_run_mode | bool)
+    - not (docker_dir_stat_rocky.stat.exists | default(false))
+  tags: [preflight, host-prep]
+
 - name: "[0/8 Rocky EL10+] Configure Docker native nftables firewall backend (/etc/docker/daemon.json)"
   ansible.builtin.copy:
     dest: /etc/docker/daemon.json
@@ -462,6 +470,23 @@
     - not (dry_run_mode | bool)
     - (docker_daemon_cfg_existing_rocky.get('firewall-backend', '') != 'nftables')
   tags: [preflight, host-prep]
+
+- name: "[0/8 Rocky EL10+] Audit live IPv4 forwarding and nftables sysctl drop-in"
+  ansible.builtin.stat:
+    path: /etc/sysctl.d/99-docker-nftables.conf
+  register: docker_nft_sysctl_stat_rocky
+  check_mode: false
+  when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+  tags: [always, preflight, host-prep, sysctl]
+
+- name: "[0/8 Rocky EL10+] Read live /proc/sys/net/ipv4/ip_forward without sudo"
+  ansible.builtin.slurp:
+    src: /proc/sys/net/ipv4/ip_forward
+  register: ipv4_forward_raw_rocky
+  failed_when: false
+  check_mode: false
+  when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+  tags: [always, preflight, host-prep, sysctl]
 
 - name: "[0/8 Rocky EL10+] Ensure IPv4 forwarding is enabled for Docker nftables backend"
   ansible.posix.sysctl:
@@ -476,6 +501,7 @@
   when:
     - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
     - not (dry_run_mode | bool)
+    - ((ipv4_forward_raw_rocky.content | default('') | b64decode | trim) != '1') or not (docker_nft_sysctl_stat_rocky.stat.exists | default(false))
   tags: [preflight, host-prep, sysctl]
 
 - name: "[0/8 Rocky EL10+] Check if IPv6 forwarding sysctl is available on host"
@@ -484,6 +510,17 @@
   register: ipv6_forwarding_stat_rocky
   check_mode: false
   when: (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+  tags: [always, preflight, host-prep, sysctl]
+
+- name: "[0/8 Rocky EL10+] Read live /proc/sys/net/ipv6/conf/all/forwarding without sudo"
+  ansible.builtin.slurp:
+    src: /proc/sys/net/ipv6/conf/all/forwarding
+  register: ipv6_forward_raw_rocky
+  failed_when: false
+  check_mode: false
+  when:
+    - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
+    - ipv6_forwarding_stat_rocky.stat.exists | default(false)
   tags: [always, preflight, host-prep, sysctl]
 
 - name: "[0/8 Rocky EL10+] Ensure IPv6 forwarding is enabled when IPv6 stack is active"
@@ -500,6 +537,7 @@
     - (ansible_facts['distribution_major_version'] | default('9') | int) >= 10
     - not (dry_run_mode | bool)
     - ipv6_forwarding_stat_rocky.stat.exists | default(false)
+    - ((ipv6_forward_raw_rocky.content | default('') | b64decode | trim) != '1') or not (docker_nft_sysctl_stat_rocky.stat.exists | default(false))
   tags: [preflight, host-prep, sysctl]
 
 - name: "[Sync Gate 0B] Flush Docker daemon restart handler before service status audit"

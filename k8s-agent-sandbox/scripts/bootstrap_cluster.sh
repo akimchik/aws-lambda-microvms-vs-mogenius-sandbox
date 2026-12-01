@@ -156,8 +156,30 @@ host_needs_privilege() {
         done
         command -v docker >/dev/null 2>&1 || return 0
         # If systemd is managing services on this Linux host and docker daemon is inactive, Stage 0 requires privilege to start it
-        if [ -d /run/systemd/system ] && ! docker info >/dev/null 2>&1; then
-            return 0
+        if [ -d /run/systemd/system ]; then
+            if ! docker info >/dev/null 2>&1; then
+                return 0
+            fi
+            local os_rel="${OS_RELEASE_FILE:-/etc/os-release}"
+            local daemon_json="${DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+            local nm_cni_conf="${NM_CNI_CONF:-/etc/NetworkManager/conf.d/90-k8s-cni.conf}"
+            if [ -r "$os_rel" ] && grep -qiE 'rhel|rocky|almalinux|centos|fedora' "$os_rel"; then
+                local maj_ver
+                maj_ver=$(awk -F= '/^VERSION_ID=/{gsub(/"/,"",$2); split($2,a,"."); print a[1]}' "$os_rel" 2>/dev/null || echo "0")
+                if [ "${maj_ver:-0}" -ge 10 ] 2>/dev/null; then
+                    if [ ! -f "$daemon_json" ] || ! grep -q '"nftables"' "$daemon_json" 2>/dev/null; then
+                        return 0
+                    fi
+                fi
+            fi
+            if command -v systemctl >/dev/null 2>&1; then
+                if systemctl is-active --quiet firewalld 2>/dev/null; then
+                    return 0
+                fi
+                if systemctl is-active --quiet NetworkManager 2>/dev/null && [ ! -f "$nm_cni_conf" ]; then
+                    return 0
+                fi
+            fi
         fi
         # Check if invoking user belongs to the docker group
         if command -v id >/dev/null 2>&1 && ! id -Gn 2>/dev/null | grep -qw docker; then

@@ -84,6 +84,16 @@
   when: ansible_facts['service_mgr'] == 'systemd'
   tags: [always, preflight, host-prep]
 
+- name: "[0/8 Linux Net] Check if systemd-networkd CNI drop-in (/etc/systemd/networkd.conf.d/99-k8s-cni.conf) exists"
+  ansible.builtin.stat:
+    path: /etc/systemd/networkd.conf.d/99-k8s-cni.conf
+  register: networkd_cni_conf_stat
+  check_mode: false
+  when:
+    - k8s_configure_network_daemons | bool
+    - ansible_facts.get('services', {}).get('systemd-networkd.service', {}).get('state', '') == 'running'
+  tags: [always, preflight, host-prep]
+
 - name: "[0/8 Linux Net] Ensure /etc/systemd/networkd.conf.d directory exists"
   ansible.builtin.file:
     path: /etc/systemd/networkd.conf.d
@@ -94,6 +104,7 @@
     - k8s_configure_network_daemons | bool
     - not (dry_run_mode | bool)
     - ansible_facts.get('services', {}).get('systemd-networkd.service', {}).get('state', '') == 'running'
+    - not (networkd_cni_conf_stat.stat.exists | default(false))
   tags: [preflight, host-prep]
 
 - name: "[0/8 Linux Net] Configure systemd-networkd ManageForeignRoutes=no & ManageForeignRoutingPolicyRules=no"
@@ -110,7 +121,18 @@
     - k8s_configure_network_daemons | bool
     - not (dry_run_mode | bool)
     - ansible_facts.get('services', {}).get('systemd-networkd.service', {}).get('state', '') == 'running'
+    - not (networkd_cni_conf_stat.stat.exists | default(false))
   tags: [preflight, host-prep]
+
+- name: "[0/8 Linux Net] Check if NetworkManager CNI drop-in (/etc/NetworkManager/conf.d/90-k8s-cni.conf) exists"
+  ansible.builtin.stat:
+    path: /etc/NetworkManager/conf.d/90-k8s-cni.conf
+  register: nm_cni_conf_stat
+  check_mode: false
+  when:
+    - k8s_configure_network_daemons | bool
+    - ansible_facts.get('services', {}).get('NetworkManager.service', {}).get('state', '') == 'running'
+  tags: [always, preflight, host-prep]
 
 - name: "[0/8 Linux Net] Ensure /etc/NetworkManager/conf.d directory exists"
   ansible.builtin.file:
@@ -122,6 +144,7 @@
     - k8s_configure_network_daemons | bool
     - not (dry_run_mode | bool)
     - ansible_facts.get('services', {}).get('NetworkManager.service', {}).get('state', '') == 'running'
+    - not (nm_cni_conf_stat.stat.exists | default(false))
   tags: [preflight, host-prep]
 
 - name: "[0/8 Linux Net] Exclude virtual CNI interfaces from NetworkManager via unmanaged-devices"
@@ -137,6 +160,7 @@
     - k8s_configure_network_daemons | bool
     - not (dry_run_mode | bool)
     - ansible_facts.get('services', {}).get('NetworkManager.service', {}).get('state', '') == 'running'
+    - not (nm_cni_conf_stat.stat.exists | default(false))
   tags: [preflight, host-prep]
 
 - name: "[0/8 Linux Net] Disable and stop nm-cloud-setup units when present"
