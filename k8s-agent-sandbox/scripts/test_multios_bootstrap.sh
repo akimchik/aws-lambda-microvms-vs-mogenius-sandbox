@@ -1799,7 +1799,12 @@ fi
 # Verify Ansible playbooks & tasks against ansible-playbook-creator structural & security rules
 if [ -n "$YAML_PY" ]; then
     if "$YAML_PY" -c '
-import yaml, glob, os
+import yaml, glob, os, re
+try:
+    import jinja2
+    jenv = jinja2.Environment()
+except ImportError:
+    jenv = None
 k8s_dir = os.environ["K8S_DIR"]
 plays = yaml.safe_load(open(os.path.join(k8s_dir, "ansible/playbooks/site.yml")))
 assert isinstance(plays, list) and len(plays) >= 1
@@ -1812,12 +1817,29 @@ for p in plays:
     for h in p.get("handlers", []):
         assert h.get("name") and h.get("listen"), f"Handler missing name or listen: {h}"
 
+def walk_jinja_strings(obj, fname):
+    if isinstance(obj, str):
+        for jm in re.finditer(r"\{\{.*?\}\}", obj, re.S):
+            if "{{" not in jm.group(0)[2:]:
+                assert "\\" not in jm.group(0), f"Invalid backslash in Jinja2 expression {jm.group(0)} in {fname}"
+        if jenv is not None and "{{" in obj:
+            jenv.parse(obj)
+    elif isinstance(obj, list):
+        for it in obj:
+            walk_jinja_strings(it, fname)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if k != "when":
+                walk_jinja_strings(v, fname)
+
 unsafe = ["become_pass", "validate_certs: false", "verify_ssl: false", "insecure: true", "no_log: false"]
 for f in sorted(glob.glob(os.path.join(k8s_dir, "ansible/tasks/*.yml"))):
-    raw = open(f).read().lower()
+    raw_orig = open(f).read()
+    raw = raw_orig.lower()
     for pat in unsafe:
         assert pat not in raw, f"Unsafe pattern {pat} in {f}"
-    for t in (yaml.safe_load(open(f)) or []):
+    for t in (yaml.safe_load(raw_orig) or []):
+        walk_jinja_strings(t, f)
         tname = t.get("name", "")
         assert tname, f"Task missing name in {f}"
         if "debug" in t or "ansible.builtin.debug" in t:

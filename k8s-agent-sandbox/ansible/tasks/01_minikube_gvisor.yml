@@ -258,11 +258,12 @@
     CTD_VER_STR=$(containerd --version 2>/dev/null || echo "")
     CTD_MAJOR=$(printf '%s\n' "$CTD_VER_STR" | grep -oE '(^|[[:space:]])v?[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d 'v[:space:]' | cut -d. -f1)
     CTD_MAJOR="${CTD_MAJOR:-1}"
+    CFG_VER=$(awk -F= '/^[[:space:]]*version[[:space:]]*=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$CONFIG_PATH" 2>/dev/null || echo "")
 
     TMP_CONFIG="/tmp/config.toml.clean.$$"
     TMP_DROPIN="/tmp/10-gvisor-runsc.toml.$$"
 
-    # Strip any duplicate inline runsc runtime blocks (delegated to drop-in), strip "cri" from disabled_plugins, and ensure top-level imports includes conf.d
+    # Strip any duplicate inline runsc runtime blocks (delegated to drop-in), strip "cri" from disabled_plugins, and merge/insert top-level imports for conf.d
     awk -v conf_glob="${CONF_D_DIR}/*.toml" '
     BEGIN { in_runsc = 0; has_imports = 0; inserted_imports = 0; }
     /^\[plugins\..*\.containerd\.runtimes\.runsc\]/ { in_runsc = 1; next; }
@@ -279,7 +280,14 @@
         gsub(/"cri"[[:space:]]*,?[[:space:]]*/, "", $0);
         gsub(/,[[:space:]]*\]/, "]", $0);
       }
-      if ($0 ~ /^[[:space:]]*imports[[:space:]]*=/ && index($0, conf_glob) > 0) {
+      if ($0 ~ /^[[:space:]]*imports[[:space:]]*=/) {
+        if (index($0, conf_glob) == 0) {
+          if ($0 ~ /\[[[:space:]]*\]/) {
+            sub(/\[[[:space:]]*\]/, "[\"" conf_glob "\"]", $0);
+          } else {
+            sub(/\]/, ", \"" conf_glob "\"]", $0);
+          }
+        }
         has_imports = 1;
       }
       print;
@@ -291,7 +299,7 @@
     }
     ' "$CONFIG_PATH" > "$TMP_CONFIG"
 
-    if [ "$CTD_MAJOR" -ge 2 ]; then
+    if [ "${CFG_VER:-}" = "3" ] || { [ -z "${CFG_VER:-}" ] && [ "$CTD_MAJOR" -ge 2 ]; }; then
       cat > "$TMP_DROPIN" <<TOML_V3
     # Managed by Ansible: containerd 2.x (config version = 3) with explicit SystemdCgroup = true
     version = 3
@@ -345,13 +353,17 @@
         fi
         sleep 1
       done
-      $SUDO_CMD crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null
+      if ! $SUDO_CMD crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null 2>&1; then
+        $SUDO_CMD journalctl -u containerd -n 20 --no-pager >&2 || true
+        exit 1
+      fi
     fi
     # END_CONTAINERD_DROPIN_RECONCILE
     CONTAINERD_EOF
-    minikube cp /tmp/reconcile_containerd.sh minikube:/tmp/reconcile_containerd.sh
-    rm -f /tmp/reconcile_containerd.sh
-    minikube ssh "PAUSE_IMAGE='{{ k8s_pause_image | default(\"registry.k8s.io/pause:3.10\") }}' bash /tmp/reconcile_containerd.sh && rm -f /tmp/reconcile_containerd.sh"
+      TARGET_PAUSE_IMAGE='{{ k8s_pause_image | default("registry.k8s.io/pause:3.10") }}'
+      minikube cp /tmp/reconcile_containerd.sh minikube:/tmp/reconcile_containerd.sh
+      rm -f /tmp/reconcile_containerd.sh
+      minikube ssh "PAUSE_IMAGE='${TARGET_PAUSE_IMAGE}' bash /tmp/reconcile_containerd.sh && rm -f /tmp/reconcile_containerd.sh"
     fi
 
     if ! kubectl get runtimeclass gvisor >/dev/null 2>&1; then
