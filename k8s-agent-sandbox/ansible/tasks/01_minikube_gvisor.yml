@@ -222,7 +222,7 @@
 
       rm -rf /tmp/gvisor_unpack
       mkdir -p /tmp/gvisor_unpack
-      curl -fsSL --retry 3 "${URL}/gvisor.tar.bz2" -o /tmp/gvisor_unpack/gvisor.tar.bz2
+      curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 "${URL}/gvisor.tar.bz2" -o /tmp/gvisor_unpack/gvisor.tar.bz2
       if command -v bzip2 >/dev/null 2>&1 || tar -tf /tmp/gvisor_unpack/gvisor.tar.bz2 >/dev/null 2>&1; then
         tar -xjf /tmp/gvisor_unpack/gvisor.tar.bz2 -C /tmp/gvisor_unpack/
       else
@@ -237,7 +237,8 @@
       rm -rf /tmp/gvisor_unpack /tmp/gvisor_raw.tar
     fi
 
-    minikube ssh 'PAUSE_IMAGE="{{ k8s_pause_image | default("registry.k8s.io/pause:3.10") }}" bash -s' <<'CONTAINERD_EOF'
+    if ! minikube ssh "grep -q 'io.containerd.runsc.v1' /etc/containerd/conf.d/10-gvisor-runsc.toml 2>/dev/null && grep -q 'SystemdCgroup = true' /etc/containerd/conf.d/10-gvisor-runsc.toml 2>/dev/null && grep -q '/etc/containerd/conf.d/\*.toml' /etc/containerd/config.toml 2>/dev/null && ! grep -qE '^disabled_plugins.*\"cri\"' /etc/containerd/config.toml 2>/dev/null && sudo crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null 2>&1"; then
+      cat > /tmp/reconcile_containerd.sh <<'CONTAINERD_EOF'
     # BEGIN_CONTAINERD_DROPIN_RECONCILE
     set -euo pipefail
     CONFIG_PATH="${CONFIG_PATH:-/etc/containerd/config.toml}"
@@ -261,11 +262,17 @@
     TMP_CONFIG="/tmp/config.toml.clean.$$"
     TMP_DROPIN="/tmp/10-gvisor-runsc.toml.$$"
 
-    # Strip any duplicate inline runsc runtime blocks (delegated to drop-in), strip "cri" from disabled_plugins, and ensure imports includes conf.d
+    # Strip any duplicate inline runsc runtime blocks (delegated to drop-in), strip "cri" from disabled_plugins, and ensure top-level imports includes conf.d
     awk -v conf_glob="${CONF_D_DIR}/*.toml" '
-    BEGIN { in_runsc = 0; has_imports = 0; }
+    BEGIN { in_runsc = 0; has_imports = 0; inserted_imports = 0; }
     /^\[plugins\..*\.containerd\.runtimes\.runsc\]/ { in_runsc = 1; next; }
-    /^\[/ { in_runsc = 0; }
+    /^\[/ {
+      in_runsc = 0;
+      if (!has_imports && !inserted_imports) {
+        printf "imports = [\"%s\"]\n\n", conf_glob;
+        inserted_imports = 1;
+      }
+    }
     {
       if (in_runsc) { next; }
       if ($0 ~ /^[[:space:]]*disabled_plugins[[:space:]]*=/) {
@@ -278,7 +285,7 @@
       print;
     }
     END {
-      if (!has_imports) {
+      if (!has_imports && !inserted_imports) {
         printf "\nimports = [\"%s\"]\n", conf_glob;
       }
     }
@@ -342,14 +349,20 @@
     fi
     # END_CONTAINERD_DROPIN_RECONCILE
     CONTAINERD_EOF
+    minikube cp /tmp/reconcile_containerd.sh minikube:/tmp/reconcile_containerd.sh
+    rm -f /tmp/reconcile_containerd.sh
+    minikube ssh "PAUSE_IMAGE='{{ k8s_pause_image | default(\"registry.k8s.io/pause:3.10\") }}' bash /tmp/reconcile_containerd.sh && rm -f /tmp/reconcile_containerd.sh"
+    fi
 
-    cat <<EOF | kubectl apply -f - >/dev/null
+    if ! kubectl get runtimeclass gvisor >/dev/null 2>&1; then
+      cat <<EOF | kubectl apply -f - >/dev/null
     apiVersion: node.k8s.io/v1
     kind: RuntimeClass
     metadata:
       name: gvisor
     handler: runsc
     EOF
+    fi
   args:
     executable: /bin/bash
   changed_when: true

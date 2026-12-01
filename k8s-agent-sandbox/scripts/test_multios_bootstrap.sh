@@ -754,6 +754,7 @@ EOF
     grep -q 'disabled_plugins = \[\]' "$CONFIG_PATH" && \
     ! grep -q 'containerd.runtimes.runsc' "$CONFIG_PATH" && \
     grep -q "imports = \[\"${CONF_D_DIR}/\*.toml\"\]" "$CONFIG_PATH" && \
+    awk '/^imports = /{imp=NR} /^\[/{if(!tbl) tbl=NR} END{exit !(imp>0 && (!tbl || imp<tbl))}' "$CONFIG_PATH" && \
     grep -q '^version = 2' "$DROPIN_PATH" && \
     grep -q 'io.containerd.grpc.v1.cri' "$DROPIN_PATH" && \
     grep -q 'SystemdCgroup = true' "$DROPIN_PATH" && \
@@ -779,6 +780,8 @@ EOF
     export CONFIG_PATH="${CTD2_DIR}/config.toml" CONF_D_DIR="${CTD2_DIR}/conf.d" DROPIN_PATH="${CTD2_DIR}/conf.d/10-gvisor-runsc.toml"
     export PAUSE_IMAGE="registry.k8s.io/pause:3.10" CONTAINERD_NO_SUDO=1 SKIP_CONTAINERD_RESTART=1 SKIP_CRICTL_CHECK=1
     bash "$CTD_SCRIPT_FILE"
+    grep -q "imports = \[\"${CONF_D_DIR}/\*.toml\"\]" "$CONFIG_PATH" && \
+    ! grep -qE 'minikube ssh.*(bash -s|<<)' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
     grep -q '^version = 3' "$DROPIN_PATH" && \
     grep -q "io.containerd.cri.v1.images" "$DROPIN_PATH" && \
     grep -q "io.containerd.cri.v1.runtime" "$DROPIN_PATH" && \

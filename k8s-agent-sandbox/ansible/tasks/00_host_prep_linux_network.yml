@@ -14,6 +14,22 @@
   check_mode: false
   tags: [always, preflight, host-prep, sysctl]
 
+- name: "[0/8 Linux Net] Audit loaded and persistent overlay/br_netfilter kernel modules"
+  ansible.builtin.shell: |
+    for m in overlay br_netfilter; do
+      if [ ! -d "/sys/module/${m}" ] || { [ ! -f "/etc/modules-load.d/${m}.conf" ] && ! grep -rqxF "${m}" /etc/modules-load.d/ 2>/dev/null; }; then
+        echo "MISSING_KMOD:${m}"
+      fi
+    done
+  register: kmod_audit
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - configure_linux_sysctl | bool
+    - host_kernel_modules_dir.stat.exists | default(false)
+  tags: [always, preflight, host-prep, sysctl]
+
 - name: "[0/8 Linux Net] Load and persist overlay & br_netfilter kernel modules"
   community.general.modprobe:
     name: "{{ item }}"
@@ -29,7 +45,40 @@
     - configure_linux_sysctl | bool
     - not (dry_run_mode | bool)
     - host_kernel_modules_dir.stat.exists | default(false)
+    - "'MISSING_KMOD:' ~ item in (kmod_audit.stdout | default(''))"
   tags: [preflight, host-prep, sysctl]
+
+- name: "[0/8 Linux Net] Audit live Kubernetes routing sysctls and per-NIC rp_filter"
+  ansible.builtin.shell: |
+    rp_target="{{ k8s_rp_filter_mode | default('2') }}"
+    cri_needs=false
+    if [ ! -f /etc/sysctl.d/99-kubernetes-cri.conf ]; then
+      cri_needs=true
+    else
+      for pair in "net/ipv4/ip_forward:1" "net/bridge/bridge-nf-call-iptables:1" "net/bridge/bridge-nf-call-ip6tables:1" "net/ipv4/conf/all/rp_filter:${rp_target}" "net/ipv4/conf/default/rp_filter:${rp_target}"; do
+        p="${pair%%:*}"; v="${pair##*:}"
+        [ "$(cat "/proc/sys/${p}" 2>/dev/null || echo '')" = "$v" ] || { cri_needs=true; break; }
+      done
+    fi
+    rp_needs=false
+    for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
+      [ -e "$f" ] || continue
+      iface=$(basename "$(dirname "$f")")
+      case "$iface" in
+        lo|all|default|veth*|br-*|docker*|cni*|flannel*|cali*|virbr*) continue ;;
+      esac
+      if [ "$(cat "$f" 2>/dev/null || echo '')" != "$rp_target" ] || [ ! -f /etc/sysctl.d/99-kubernetes-cri.conf ]; then
+        rp_needs=true; break
+      fi
+    done
+    echo "CRI_SYSCTL_NEEDS_UPDATE=${cri_needs}"
+    echo "RP_FILTER_NEEDS_UPDATE=${rp_needs}"
+  register: cri_sysctl_audit
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: configure_linux_sysctl | bool
+  tags: [always, preflight, host-prep, sysctl]
 
 - name: "[0/8 Linux Net] Apply high-precedence Kubernetes routing sysctls (/etc/sysctl.d/99-kubernetes-cri.conf)"
   ansible.posix.sysctl:
@@ -51,6 +100,7 @@
   when:
     - configure_linux_sysctl | bool
     - not (dry_run_mode | bool)
+    - "'CRI_SYSCTL_NEEDS_UPDATE=true' in (cri_sysctl_audit.stdout | default(''))"
   tags: [preflight, host-prep, sysctl]
 
 - name: "[0/8 Linux Net] Apply uniform rp_filter ({{ k8s_rp_filter_mode | default('2') }}) across active non-loopback interfaces (prevents max() drop)"
@@ -68,6 +118,7 @@
   when:
     - configure_linux_sysctl | bool
     - not (dry_run_mode | bool)
+    - "'RP_FILTER_NEEDS_UPDATE=true' in (cri_sysctl_audit.stdout | default(''))"
   tags: [preflight, host-prep, sysctl]
 
 - name: "[Sync Gate 1] Flush handlers after kernel module & sysctl configuration"
@@ -412,6 +463,7 @@
     - ansible_facts['os_family'] == 'RedHat'
     - ansible_facts['selinux'] is defined
     - ansible_facts['selinux']['status'] | default('disabled') != 'disabled'
+    - (ansible_facts['selinux']['mode'] | default('') | lower) != (k8s_selinux_state | default('permissive') | lower)
     - configure_linux_sysctl | bool
     - not (dry_run_mode | bool)
   tags: [preflight, host-prep]
