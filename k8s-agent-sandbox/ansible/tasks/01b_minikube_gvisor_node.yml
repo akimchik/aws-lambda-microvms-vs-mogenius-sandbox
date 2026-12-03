@@ -9,8 +9,9 @@
   ansible.builtin.lineinfile:
     path: /etc/hosts
     regexp: 'control-plane\.minikube\.internal$'
-    line: "{{ minikube_control_plane_ip }} control-plane.minikube.internal"
+    line: "{{ minikube_control_plane_ip }}\tcontrol-plane.minikube.internal"
     state: present
+    unsafe_writes: true
   become: true
   when: not (dry_run_mode | bool)
   tags: [minikube, gvisor]

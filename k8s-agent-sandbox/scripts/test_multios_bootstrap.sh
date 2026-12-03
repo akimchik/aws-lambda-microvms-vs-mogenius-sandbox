@@ -1749,9 +1749,10 @@ else
     assert_test "Security probes: Dynamic KUBERNETES_SERVICE_HOST resolution missing" 1
 fi
 
-# Verify idempotent /etc/hosts update for control-plane.minikube.internal via native lineinfile
+# Verify idempotent /etc/hosts update for control-plane.minikube.internal via native lineinfile (unsafe_writes for Docker bind mounts)
 if grep -q "ansible.builtin.lineinfile:" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
-   grep -q "control-plane" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml"; then
+   grep -q "control-plane" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "unsafe_writes: true" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml"; then
     assert_test "tasks/01b_minikube_gvisor_node.yml: Idempotent /etc/hosts update via native lineinfile verified" 0
 else
     assert_test "tasks/01b_minikube_gvisor_node.yml: Idempotent /etc/hosts update missing" 1
