@@ -16,7 +16,7 @@ This guide provides end-to-end instructions for provisioning and running the **2
 ### Multi-Architecture Notes (`aarch64` vs `x86_64`)
 * **We initially built and validated this platform on `aarch64`** (Apple Silicon M-series).
 * **100% Multi-Arch Image Support:** All container images in the stack (`ghcr.io/mogenius/agent-sandbox-chart/sandbox-default:1.2.1`, `bitnami/mongodb`, `grafana/grafana`, `ingress-nginx/controller`, `prometheus/prometheus`, `kubeshop/testkube-api-server`, `grafana/k6`) provide native multi-architecture manifests supporting both `linux/amd64` and `linux/arm64`.
-* **Self-Contained gVisor Binary Installation:** In `k8s-agent-sandbox/ansible/tasks/01_minikube_gvisor.yml`, Stage 1 (`[3/8]`) downloads the official Google gVisor release archive (`gvisor.tar.bz2`, containing `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/gvisor_sentry`) matching the detected CPU architecture (`x86_64` or `aarch64`) directly from Google Cloud Storage (`storage.googleapis.com/gvisor/releases/release/latest/${ARCH}`). This avoids reliance on APT package managers, third-party OpenSUSE/Kubic repositories, or expired GPG keys inside the Minikube node.
+* **Self-Contained gVisor Binary Installation:** In `k8s-agent-sandbox/ansible/tasks/01b_minikube_gvisor_node.yml` (native SSH play) and `k8s-agent-sandbox/ansible/templates/10-gvisor-runsc.toml.j2`, Stage 3 (`[3/8 Node]`) downloads the official Google gVisor release archive (`gvisor.tar.bz2`, containing `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/gvisor_sentry`) matching the detected CPU architecture (`x86_64` or `aarch64`) directly from Google Cloud Storage (`storage.googleapis.com/gvisor/releases/release/latest/${ARCH}`). This avoids reliance on APT package managers, third-party OpenSUSE/Kubic repositories, or expired GPG keys inside the Minikube node.
 
 ---
 
@@ -104,12 +104,12 @@ To avoid having to type long nested script paths or memorize CLI flags, the root
 
 | Goal / Stage | Make Target (Recommended) | Direct Script Command | Profile / Sizing | Privilege (`sudo` / `BECOME`) Required |
 | :--- | :--- | :--- | :--- | :--- |
-| **Fast Verification** | `make check` *(or `make test`)* | `./k8s-agent-sandbox/scripts/test_multios_bootstrap.sh` | **Zero VM (~15s)**: 155 unit, live HTTP/containerd runtime, POSIX `/bin/sh` & security tests | ❌ No |
+| **Fast Verification** | `make check` *(or `make test`)* | `./k8s-agent-sandbox/scripts/test_multios_bootstrap.sh` | **Zero VM (~15s)**: 158 unit, live HTTP/containerd runtime, POSIX `/bin/sh` & security tests | ❌ No |
 | **Read-Only Audit** | `make dry-run` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh --dry-run` | **Zero VM (~5s)**: Ansible `--check --diff`, sizing audit | ❌ No |
 | **Tool Preflight** | `make preflight` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh --preflight-only` | Host CLI discovery, Docker install & `docker` group setup (`[0/8]`) | ⚠️ **Yes (`sudo` on Linux) if tools/Docker missing, `docker.service` stopped, or user not in `docker` group**; ❌ No once configured |
 | **Reconcile Cluster**| `make cluster` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh` | Full 8-layer deployment (Stage 0 preflight + Stages 1–8 user-space K8s) | ⚠️ **Yes (`sudo` in Stage 0) if tools/Docker missing, `docker.service` stopped, or user not in `docker` group**; ❌ No (100% user space) once configured |
 | **Cluster Status** | `make status` | `kubectl get nodes -o wide && kubectl get pods -A` | Prints status of Minikube nodes and workload pods | ❌ No |
-| **Teardown** | `make clean` | `minikube delete && rm -f k8s-agent-sandbox/testkube/test-workflow*.yaml` | Deletes local Minikube cluster nodes & rendered workflows | ❌ No |
+| **Teardown** | `make clean` | `minikube stop; minikube delete --all && rm -f k8s-agent-sandbox/testkube/test-workflow*.yaml` | Stops and deletes all local Minikube cluster profiles & rendered workflows | ❌ No |
 | **Security Audit** | `make test-security` | `testkube run tw agent-sandbox-security-audit -f` | In-guest threat probe + k6 fuzzing (`DURATION=1m QPS=20 FORCE_FRESH=true`) | ❌ No |
 | **Performance Benchmark** | `make test-benchmark` | `testkube run tw agent-sandbox-benchmark -f` | 60 QPS concurrency & cold/warm benchmark (`DURATION=30s QPS=60 SANDBOX_COUNT=1 CODE_VERSION=v1.2.1 FORCE_FRESH=true`) | ❌ No |
 | **Sustained Load** | `make test-load` | `testkube run tw agent-sandbox-sustained-load -f` | Sustained 70 RPS multi-sandbox load test (`DURATION=2m QPS=100 SANDBOX_COUNT=3`) | ❌ No |

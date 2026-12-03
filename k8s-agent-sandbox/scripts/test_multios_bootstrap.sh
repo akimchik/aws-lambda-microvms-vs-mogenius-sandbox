@@ -1378,6 +1378,14 @@ else
     done
 fi
 
+# Regression Test: Makefile 'clean' stops and deletes all Minikube profiles
+if grep -q "minikube stop" "${REPO_ROOT}/Makefile" && \
+   grep -q "minikube delete --all" "${REPO_ROOT}/Makefile"; then
+    assert_test "Makefile: 'clean' target runs minikube stop and minikube delete --all" 0
+else
+    assert_test "Makefile: 'clean' target runs minikube stop and minikube delete --all" 1
+fi
+
 # Regression Test: tasks/00_host_prep_{ubuntu,rocky}.yml audits and adjusts open file limits & systemd DefaultLimitNOFILE on Linux
 if grep -q "nofile_controls" "${K8S_DIR}/ansible/group_vars/all.yml" && \
    grep -q "DefaultLimitNOFILE" "${K8S_DIR}/ansible/tasks/00_host_prep_ubuntu.yml" && \

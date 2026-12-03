@@ -40,8 +40,9 @@ This repository contains the end-to-end reference architectures, deployment mani
 │   │   ├── requirements.yml             # Official ansible.posix (>=1.5.4) & community.general (>=7.0.0) collections
 │   │   ├── inventory.ini                # Localhost & remote VM inventory
 │   │   ├── group_vars/all.yml           # Cluster sizing, chart versions, sysctl & Linux hardening params
-│   │   ├── playbooks/site.yml           # Unified multi-stage playbook with handlers & Sync Gate 2
-│   │   └── tasks/                       # Modular tasks: preflight assertions, Darwin/Ubuntu/Rocky/Linux-net, Minikube/containerd 2.x, K8s stack
+│   │   ├── playbooks/site.yml           # Unified multi-stage playbook with handlers & Sync Gate 2 & 3
+│   │   ├── templates/                   # Jinja2 templates: version-aware containerd drop-in (10-gvisor-runsc.toml.j2)
+│   │   └── tasks/                       # Modular tasks: preflight assertions, Darwin/Ubuntu/Rocky/Linux-net, Minikube, native SSH gVisor node play, K8s stack
 │   ├── scripts/
 │   │   ├── bootstrap_cluster.sh         # Thin CLI wrapper delegating to ansible-core (--dry-run vs --preflight-only)
 │   │   └── test_multios_bootstrap.sh    # Multi-OS & multi-arch integration test suite (sources reconciler)
@@ -161,12 +162,12 @@ To eliminate typing long nested script paths or memorizing CLI flags, the root [
 
 | Goal / Stage | Make Target (Recommended) | Direct Script Equivalent | Execution Profile | Privilege (`sudo` / `BECOME`) Required |
 | :--- | :--- | :--- | :--- | :--- |
-| **Fast Verification** | `make check` *(or `make test`)* | `./k8s-agent-sandbox/scripts/test_multios_bootstrap.sh` | **Zero VM (~15s)**: 155 unit, live HTTP/containerd runtime, POSIX `/bin/sh` & security tests | ❌ No |
+| **Fast Verification** | `make check` *(or `make test`)* | `./k8s-agent-sandbox/scripts/test_multios_bootstrap.sh` | **Zero VM (~15s)**: 158 unit, live HTTP/containerd runtime, POSIX `/bin/sh` & security tests | ❌ No |
 | **Read-Only Audit** | `make dry-run` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh --dry-run` | **Zero VM (~5s)**: Ansible `--check --diff`, host tool & sizing audit | ❌ No |
 | **Tool Preflight** | `make preflight` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh --preflight-only` | Host CLI discovery, Docker install & `docker` group setup (`[0/8]`) | ⚠️ **Yes (`sudo` on Linux) if tools/Docker missing, `docker.service` stopped, or user not in `docker` group**; ❌ No once configured |
 | **Reconcile Cluster**| `make cluster` | `./k8s-agent-sandbox/scripts/bootstrap_cluster.sh` | Full 8-layer deployment (Stage 0 preflight + Stages 1–8 user-space K8s) | ⚠️ **Yes (`sudo` in Stage 0) if tools/Docker missing, `docker.service` stopped, or user not in `docker` group**; ❌ No (100% user space) once configured |
 | **Cluster Status** | `make status` | `kubectl get nodes -o wide && kubectl get pods -A` | Prints status of Minikube nodes and workload pods | ❌ No |
-| **Teardown** | `make clean` | `minikube delete && rm -f k8s-agent-sandbox/testkube/test-workflow*.yaml` | Deletes local Minikube cluster nodes & rendered workflows | ❌ No |
+| **Teardown** | `make clean` | `minikube stop; minikube delete --all && rm -f k8s-agent-sandbox/testkube/test-workflow*.yaml` | Stops and deletes all local Minikube cluster profiles & rendered workflows | ❌ No |
 | **Security Audit** | `make test-security` | `testkube run tw agent-sandbox-security-audit -f` | In-guest threat probe + k6 fuzzing (`DURATION=1m QPS=20 FORCE_FRESH=true`) | ❌ No |
 | **Performance Benchmark** | `make test-benchmark` | `testkube run tw agent-sandbox-benchmark -f` | 60 QPS concurrency & cold/warm benchmark (`DURATION=30s QPS=60 SANDBOX_COUNT=1 CODE_VERSION=v1.2.1 FORCE_FRESH=true`) | ❌ No |
 | **Sustained Load** | `make test-load` | `testkube run tw agent-sandbox-sustained-load -f` | Sustained 70 RPS multi-sandbox load test (`DURATION=2m QPS=100 SANDBOX_COUNT=3`) | ❌ No |
