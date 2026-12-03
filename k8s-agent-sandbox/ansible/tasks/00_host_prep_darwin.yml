@@ -23,24 +23,106 @@
   check_mode: false
   tags: [always, preflight, host-prep]
 
-- name: "[0/8 macOS] Install missing CLI tools via Homebrew"
-  ansible.builtin.shell: |
-    set -e
-    for tool in {{ cli_audit_darwin.stdout_lines | join(' ') }}; do
-      if [ "$tool" = "testkube" ]; then
-        brew install kubeshop/testkube/testkube || brew install testkube
-      else
-        brew install "$tool"
-      fi
-    done
-  environment:
-    PATH: "{{ brew_prefix }}/bin:{{ brew_prefix }}/sbin:{{ ansible_facts['env']['PATH'] }}"
-  args:
-    executable: /bin/bash
-  changed_when: true
+- name: "[0/8 macOS] Audit GNU tar (gtar) availability for native ansible.builtin.unarchive"
+  ansible.builtin.stat:
+    path: "{{ brew_prefix }}/bin/gtar"
+  register: darwin_gtar_stat
+  check_mode: false
+  tags: [always, preflight, host-prep]
+
+- name: "[0/8 macOS] Detect controller proxy CA bundle for Homebrew HTTPS downloads"
+  ansible.builtin.set_fact:
+    darwin_proxy_ca_bundle: "{{ (lookup('env', 'SSL_CERT_FILE') or lookup('env', 'CURL_CA_BUNDLE')) | default('', true) }}"
+    darwin_existing_homebrew_curlrc: "{{ lookup('env', 'HOMEBREW_CURLRC') | default('', true) }}"
+  check_mode: false
+  tags: [always, preflight, host-prep]
+
+- name: "[0/8 macOS] Verify controller proxy CA bundle file exists when configured"
+  ansible.builtin.stat:
+    path: "{{ darwin_proxy_ca_bundle }}"
+  register: darwin_proxy_ca_stat
   when:
-    - (cli_audit_darwin.stdout_lines | default([]) | length) > 0
-    - not (dry_run_mode | bool)
+    - (darwin_proxy_ca_bundle | length) > 0
+    - (darwin_existing_homebrew_curlrc | length) == 0
+  check_mode: false
+  tags: [always, preflight, host-prep]
+
+- name: "[0/8 macOS] Install missing CLI tools and GNU tar via Homebrew"
+  block:
+    - name: "[0/8 macOS] Create temporary Homebrew curlrc to pass controller CA bundle past brew env filtering"
+      ansible.builtin.tempfile:
+        state: file
+        prefix: homebrew-curlrc-
+      register: darwin_homebrew_curlrc_tmp
+      when:
+        - darwin_proxy_ca_stat.stat.exists | default(false)
+        - (cli_audit_darwin.stdout_lines | default([]) | length) > 0 or not (darwin_gtar_stat.stat.exists | default(false))
+        - not (dry_run_mode | bool)
+      tags: [preflight, host-prep]
+
+    - name: "[0/8 macOS] Write proxy CA bundle directive to temporary Homebrew curlrc"
+      ansible.builtin.copy:
+        dest: "{{ darwin_homebrew_curlrc_tmp.path }}"
+        content: |
+          cacert = "{{ darwin_proxy_ca_bundle }}"
+        mode: "0600"
+      when:
+        - (darwin_homebrew_curlrc_tmp.path | default('')) | length > 0
+      tags: [preflight, host-prep]
+
+    - name: "[0/8 macOS] Build Homebrew execution environment dictionary"
+      ansible.builtin.set_fact:
+        darwin_homebrew_env: >-
+          {{
+            {'PATH': brew_prefix ~ '/bin:' ~ brew_prefix ~ '/sbin:' ~ ansible_facts['env']['PATH']}
+            | combine(
+                {'HOMEBREW_CURLRC': darwin_homebrew_curlrc_tmp.path, 'HOMEBREW_NO_AUTO_UPDATE': '1'}
+                if ((darwin_homebrew_curlrc_tmp.path | default('')) | length > 0)
+                else {}
+              )
+          }}
+      check_mode: false
+      tags: [preflight, host-prep]
+
+    - name: "[0/8 macOS] Install missing CLI tools via Homebrew"
+      ansible.builtin.shell: |
+        set -e
+        for tool in {{ cli_audit_darwin.stdout_lines | join(' ') }}; do
+          if [ "$tool" = "testkube" ]; then
+            brew install kubeshop/testkube/testkube || brew install testkube
+          else
+            brew install "$tool"
+          fi
+        done
+      environment: "{{ darwin_homebrew_env }}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when:
+        - (cli_audit_darwin.stdout_lines | default([]) | length) > 0
+        - not (dry_run_mode | bool)
+      tags: [preflight, host-prep]
+
+    - name: "[0/8 macOS] Ensure GNU tar (gnu-tar) is installed via Homebrew for native ansible.builtin.unarchive"
+      community.general.homebrew:
+        name: gnu-tar
+        state: present
+        path: "{{ brew_prefix }}/bin"
+      environment: "{{ darwin_homebrew_env }}"
+      when:
+        - not (darwin_gtar_stat.stat.exists | default(false))
+        - not (dry_run_mode | bool)
+      tags: [preflight, host-prep]
+  always:
+    - name: "[0/8 macOS] Remove temporary Homebrew curlrc file"
+      ansible.builtin.file:
+        path: "{{ darwin_homebrew_curlrc_tmp.path }}"
+        state: absent
+      when:
+        - darwin_homebrew_curlrc_tmp is defined
+        - (darwin_homebrew_curlrc_tmp.path | default('')) | length > 0
+      check_mode: false
+      tags: [preflight, host-prep]
   tags: [preflight, host-prep]
 
 - name: "[0/8 macOS] Verify Docker container runtime is available on host"

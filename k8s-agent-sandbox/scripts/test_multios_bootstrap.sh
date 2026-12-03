@@ -722,74 +722,172 @@ fi
 # ==============================================================================
 echo -e "\n${YELLOW}[4/6] Testing Real Ansible Embedded Task Logic & Live Component Servers...${NC}"
 
-# Extract the real version-aware containerd drop-in script from tasks/01_minikube_gvisor.yml and execute against containerd 1.x (v2) & 2.x (v3)
-CTD_SCRIPT_FILE="${MOCK_TMP_DIR}/reconcile_containerd.sh"
-sed -n '/# BEGIN_CONTAINERD_DROPIN_RECONCILE/,/# END_CONTAINERD_DROPIN_RECONCILE/p' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" | sed 's/^    //' > "$CTD_SCRIPT_FILE"
-chmod +x "$CTD_SCRIPT_FILE"
+# Render and validate 10-gvisor-runsc.toml.j2 + real containerd config reconciliation regexes/logic from tasks/01b_minikube_gvisor_node.yml
+if [ -n "$RUNTIME_TEST_PY" ]; then
+    "$RUNTIME_TEST_PY" -c '
+import jinja2, os, re, sys, yaml
 
-# Test A: containerd 1.7.20 (config v2), stripping "cri" from disabled_plugins & duplicate inline runsc stanzas, plus idempotent second pass
-(
-    CTD1_DIR="${MOCK_TMP_DIR}/ctd1"
-    mkdir -p "${CTD1_DIR}/bin" "${CTD1_DIR}/conf.d"
-    cat << 'EOF' > "${CTD1_DIR}/bin/containerd"
-#!/bin/sh
-if [ "$1" = "--version" ]; then echo "containerd github.com/containerd/containerd v1.7.20 8fc6bcff51318944179630522a095cc9dbf9f353"; fi
-EOF
-    chmod +x "${CTD1_DIR}/bin/containerd"
-    cat << 'EOF' > "${CTD1_DIR}/config.toml"
-disabled_plugins = ["cri"]
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+k8s_dir = os.environ["K8S_DIR"]
+env = jinja2.Environment(loader=jinja2.FileSystemLoader(os.path.join(k8s_dir, "ansible/templates")))
+env.filters["bool"] = lambda v: str(v).lower() in ("true", "1", "yes") if isinstance(v, str) else bool(v)
+tmpl = env.get_template("10-gvisor-runsc.toml.j2")
+
+for dropin_ver, cgroup_driver, expected_systemd in [
+    (2, "cgroupfs", False),
+    (2, "systemd", True),
+    (3, "cgroupfs", False),
+    (3, "systemd", True),
+]:
+    rendered = tmpl.render(
+        containerd_dropin_version=dropin_ver,
+        node_kubelet_cgroup_driver=cgroup_driver,
+        node_systemd_cgroup=expected_systemd,
+        k8s_pause_image="registry.k8s.io/pause:3.10",
+        gvisor_containerd_runtime_type="io.containerd.runsc.v1",
+    )
+    assert f"version = {dropin_ver}" in rendered
+    assert f"SystemdCgroup = {str(expected_systemd).lower()}" in rendered
+    assert "io.containerd.runsc.v1" in rendered
+    if dropin_ver >= 3:
+        assert "io.containerd.cri.v1.images" in rendered
+        assert "io.containerd.cri.v1.runtime" in rendered
+        assert "registry.k8s.io/pause:3.10" in rendered
+    else:
+        assert "io.containerd.grpc.v1.cri" in rendered
+    if tomllib is not None:
+        parsed = tomllib.loads(rendered)
+        assert parsed["version"] == dropin_ver
+        cri_key = "io.containerd.cri.v1.runtime" if dropin_ver >= 3 else "io.containerd.grpc.v1.cri"
+        assert parsed["plugins"][cri_key]["containerd"]["runtimes"]["runc"]["options"]["SystemdCgroup"] is expected_systemd
+        assert parsed["plugins"][cri_key]["containerd"]["runtimes"]["runsc"]["runtime_type"] == "io.containerd.runsc.v1"
+' >/dev/null 2>&1 && \
+    assert_test "templates/10-gvisor-runsc.toml.j2: Renders valid TOML across v2/v3 x cgroupfs/systemd matrix" 0 || \
+    assert_test "templates/10-gvisor-runsc.toml.j2: Renders valid TOML across v2/v3 x cgroupfs/systemd matrix failed" 1
+
+    "$RUNTIME_TEST_PY" -c '
+import os, re, sys, yaml
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+k8s_dir = os.environ["K8S_DIR"]
+tasks = yaml.safe_load(open(os.path.join(k8s_dir, "ansible/tasks/01b_minikube_gvisor_node.yml")))
+by_name = {t["name"]: t for t in tasks if isinstance(t, dict) and "name" in t}
+
+cri_re = by_name["[3/8 Node] Remove '\''cri'\'' from disabled_plugins in containerd config.toml"]["ansible.builtin.replace"]["regexp"]
+runsc_re = by_name["[3/8 Node] Remove inline runsc runtime stanzas from containerd config.toml (delegated to conf.d drop-in)"]["ansible.builtin.replace"]["regexp"]
+empty_imp_re = by_name["[3/8 Node] Populate empty top-level imports list with conf.d glob"]["ansible.builtin.replace"]["regexp"]
+merge_imp_re = by_name["[3/8 Node] Merge conf.d glob into existing top-level imports list"]["ansible.builtin.replace"]["regexp"]
+conf_glob = "/etc/containerd/conf.d/*.toml"
+
+def reconcile_config_toml(txt):
+    def analyze(t):
+        top_lines = []
+        seen_table = False
+        for line in t.splitlines():
+            if not seen_table and line.lstrip().startswith("["):
+                seen_table = True
+            elif not seen_table:
+                top_lines.append(line)
+        has_tables = seen_table
+        has_imports = any(re.match(r"^imports[ ]*=", l.strip()) for l in top_lines)
+        has_conf_d = has_imports and any((not l.strip().startswith("#")) and (conf_glob in l) for l in top_lines)
+        has_empty = any(l.strip().replace(" ", "").startswith("imports=[]") for l in top_lines)
+        return has_tables, has_imports, has_conf_d, has_empty
+
+    out = re.sub(cri_re, r"\1", txt, flags=re.MULTILINE)
+    out = re.sub(runsc_re, "", out, flags=re.MULTILINE)
+    has_tables, has_imports, has_conf_d, has_empty = analyze(out)
+    if not has_imports and has_tables:
+        out = re.sub(r"^([ \t]*\[)", f"imports = [\"{conf_glob}\"]\n\\1", out, count=1, flags=re.MULTILINE)
+    elif not has_imports and not has_tables:
+        out = out.rstrip("\n") + f"\nimports = [\"{conf_glob}\"]\n"
+    elif has_imports and not has_conf_d and has_empty:
+        out = re.sub(empty_imp_re, lambda m: m.group(1) + f"[\"{conf_glob}\"]", out, flags=re.MULTILINE)
+    elif has_imports and not has_conf_d and not has_empty:
+        out = re.sub(merge_imp_re, lambda m: m.group(1) + f"\"{conf_glob}\", ", out, flags=re.MULTILINE)
+    return out
+
+# Case A: containerd 1.7.x (v2), disabled cri, duplicate inline runsc + .options, missing imports
+case_a = """disabled_plugins = ["cri"]
 [plugins."io.containerd.grpc.v1.cri"]
   sandbox_image = "registry.k8s.io/pause:3.9"
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
   runtime_type = "io.containerd.runsc.v1"
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc.options]
+  BinaryName = "/usr/bin/runsc"
 [metrics]
   address = "127.0.0.1:1338"
 [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
   runtime_type = "io.containerd.runsc.v1"
-EOF
-    export PATH="${CTD1_DIR}/bin:${PATH}"
-    export CONFIG_PATH="${CTD1_DIR}/config.toml" CONF_D_DIR="${CTD1_DIR}/conf.d" DROPIN_PATH="${CTD1_DIR}/conf.d/10-gvisor-runsc.toml"
-    export PAUSE_IMAGE="registry.k8s.io/pause:3.10" CONTAINERD_NO_SUDO=1 SKIP_CONTAINERD_RESTART=1 SKIP_CRICTL_CHECK=1
-    bash "$CTD_SCRIPT_FILE"
-    grep -q 'disabled_plugins = \[\]' "$CONFIG_PATH" && \
-    ! grep -q 'containerd.runtimes.runsc' "$CONFIG_PATH" && \
-    grep -q "imports = \[\"${CONF_D_DIR}/\*.toml\"\]" "$CONFIG_PATH" && \
-    awk '/^imports = /{imp=NR} /^\[/{if(!tbl) tbl=NR} END{exit !(imp>0 && (!tbl || imp<tbl))}' "$CONFIG_PATH" && \
-    grep -q '^version = 2' "$DROPIN_PATH" && \
-    grep -q 'io.containerd.grpc.v1.cri' "$DROPIN_PATH" && \
-    grep -q 'SystemdCgroup = true' "$DROPIN_PATH" && \
-    grep -q 'runtime_type = "io.containerd.runsc.v1"' "$DROPIN_PATH" && \
-    bash "$CTD_SCRIPT_FILE"
-) && assert_test "tasks/01_minikube_gvisor.yml: Live containerd 1.x (v2) reconciles conf.d drop-in, strips disabled cri & deduplicates runsc idempotently" 0 || \
-    assert_test "tasks/01_minikube_gvisor.yml: Live containerd 1.x (v2) drop-in reconciliation failed" 1
+"""
+out_a = reconcile_config_toml(case_a)
+assert "disabled_plugins = []" in out_a
+assert "runtimes.runsc" not in out_a
+assert f"imports = [\"{conf_glob}\"]" in out_a
+assert out_a.index("imports = ") < out_a.index("[plugins.")
+assert reconcile_config_toml(out_a) == out_a
+if tomllib is not None:
+    assert tomllib.loads(out_a)["imports"] == [conf_glob]
 
-# Test B: containerd 2.2.0 (config v3, omitted SystemdCgroup in default config)
-(
-    CTD2_DIR="${MOCK_TMP_DIR}/ctd2"
-    mkdir -p "${CTD2_DIR}/bin" "${CTD2_DIR}/conf.d"
-    cat << 'EOF' > "${CTD2_DIR}/bin/containerd"
-#!/bin/sh
-if [ "$1" = "--version" ]; then echo "containerd github.com/containerd/containerd/v2 v2.2.0 1234567890abcdef"; fi
-EOF
-    chmod +x "${CTD2_DIR}/bin/containerd"
-    cat << 'EOF' > "${CTD2_DIR}/config.toml"
-version = 3
+# Case B: containerd 2.3.x (version = 2) with "# imports" comment before [grpc]
+case_b = """version = 2
 root = "/var/lib/containerd"
-EOF
-    export PATH="${CTD2_DIR}/bin:${PATH}"
-    export CONFIG_PATH="${CTD2_DIR}/config.toml" CONF_D_DIR="${CTD2_DIR}/conf.d" DROPIN_PATH="${CTD2_DIR}/conf.d/10-gvisor-runsc.toml"
-    export PAUSE_IMAGE="registry.k8s.io/pause:3.10" CONTAINERD_NO_SUDO=1 SKIP_CONTAINERD_RESTART=1 SKIP_CRICTL_CHECK=1
-    bash "$CTD_SCRIPT_FILE"
-    grep -q "imports = \[\"${CONF_D_DIR}/\*.toml\"\]" "$CONFIG_PATH" && \
-    ! grep -qE 'minikube ssh.*(bash -s|<<)' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
-    grep -q '^version = 3' "$DROPIN_PATH" && \
-    grep -q "io.containerd.cri.v1.images" "$DROPIN_PATH" && \
-    grep -q "io.containerd.cri.v1.runtime" "$DROPIN_PATH" && \
-    grep -q "SystemdCgroup = true" "$DROPIN_PATH" && \
-    grep -q "runtime_type = 'io.containerd.runsc.v1'" "$DROPIN_PATH" && \
-    bash "$CTD_SCRIPT_FILE"
-) && assert_test "tasks/01_minikube_gvisor.yml: Live containerd 2.x (v3) renders version=3 drop-in with pinned_images, SystemdCgroup=true & runsc" 0 || \
-    assert_test "tasks/01_minikube_gvisor.yml: Live containerd 2.x (v3) drop-in reconciliation failed" 1
+# imports
+[grpc]
+  address = "/run/containerd/containerd.sock"
+"""
+out_b = reconcile_config_toml(case_b)
+assert f"imports = [\"{conf_glob}\"]" in out_b
+assert out_b.index("imports = ") < out_b.index("[grpc]")
+assert reconcile_config_toml(out_b) == out_b
+if tomllib is not None:
+    assert tomllib.loads(out_b)["imports"] == [conf_glob]
+
+# Case C: empty imports = [] with single-quoted cri
+case_c = """version = 3
+imports = []
+disabled_plugins = ['\''cri'\'', '\''foo'\'']
+"""
+out_c = reconcile_config_toml(case_c)
+assert f"imports = [\"{conf_glob}\"]" in out_c
+assert "disabled_plugins = ['\''foo'\'']" in out_c
+assert reconcile_config_toml(out_c) == out_c
+if tomllib is not None:
+    assert tomllib.loads(out_c)["imports"] == [conf_glob]
+
+# Case D: multi-line imports = [...]
+case_d = """version = 3
+imports = [
+  "/etc/containerd/other.toml",
+]
+[plugins]
+"""
+out_d = reconcile_config_toml(case_d)
+assert conf_glob in out_d and "/etc/containerd/other.toml" in out_d
+assert reconcile_config_toml(out_d) == out_d
+if tomllib is not None:
+    assert tomllib.loads(out_d)["imports"] == [conf_glob, "/etc/containerd/other.toml"]
+' >/dev/null 2>&1 && \
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Reconciles config.toml imports (absent/# imports/empty/multi-line), strips cri & runsc idempotently" 0 || \
+    assert_test "tasks/01b_minikube_gvisor_node.yml: config.toml reconciliation logic failed" 1
+else
+    skip_test "templates/10-gvisor-runsc.toml.j2 & 01b_minikube_gvisor_node.yml: requires Python yaml+jinja2"
+fi
+
+if ! grep -q "minikube ssh" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   ! grep -qE 'minikube ssh.*(bash -s|<<)' "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml"; then
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Uses 100% native Ansible SSH play (zero minikube ssh wrappers)" 0
+else
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Unexpected minikube ssh script wrapper found" 1
+fi
 
 # Live Execution Test: Extract MINIKUBE_DNS_RECONCILE from 01_minikube_gvisor.yml and verify broken-gateway remediation vs healthy idempotency
 DNS_SCRIPT_FILE="${MOCK_TMP_DIR}/reconcile_minikube_dns.sh"
@@ -1088,15 +1186,18 @@ else
     assert_test "tasks/00_host_prep_{ubuntu,rocky}.yml: audits openssl and implements VERIFY_CHECKSUM fallback for Helm installer" 1
 fi
 
-# Regression Test: tasks/00_host_prep_darwin.yml dynamically resolves Homebrew prefix (HOMEBREW_PREFIX / arm64 /opt/homebrew vs x86_64 /usr/local)
+# Regression Test: tasks/00_host_prep_darwin.yml dynamically resolves Homebrew prefix (HOMEBREW_PREFIX / arm64 /opt/homebrew vs x86_64 /usr/local), forwards controller CA via HOMEBREW_CURLRC, and provisions gnu-tar natively without sudo
 if grep -q "brew_prefix:" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
    grep -q "HOMEBREW_PREFIX" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
+   grep -q "HOMEBREW_CURLRC" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
    grep -q "/opt/homebrew" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
    grep -q "/usr/local" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
+   grep -q "community.general.homebrew:" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
+   grep -q "gnu-tar" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml" && \
    ! grep -q "become:" "${K8S_DIR}/ansible/tasks/00_host_prep_darwin.yml"; then
-    assert_test "tasks/00_host_prep_darwin.yml: resolves HOMEBREW_PREFIX and architecture-specific prefix without sudo" 0
+    assert_test "tasks/00_host_prep_darwin.yml: resolves HOMEBREW_PREFIX and installs gnu-tar natively without sudo" 0
 else
-    assert_test "tasks/00_host_prep_darwin.yml: resolves HOMEBREW_PREFIX and architecture-specific prefix without sudo" 1
+    assert_test "tasks/00_host_prep_darwin.yml: resolves HOMEBREW_PREFIX and installs gnu-tar natively without sudo" 1
 fi
 
 # Regression Test: tasks/00_host_prep_{ubuntu,rocky}.yml implements Docker CE installation and readiness verification
@@ -1374,14 +1475,17 @@ EOF
 ) && assert_test "tasks/00_host_prep.yml: Sysctl audit evaluates NEEDS_ADJUSTMENT=true when kernel limits are lower than required" 0 || \
    assert_test "tasks/00_host_prep.yml: Sysctl audit evaluates NEEDS_ADJUSTMENT=true when kernel limits are lower than required" 1
 
-# Regression Test: tasks/01_minikube_gvisor.yml uses uncompressed tar archive transfer (regular file over scp)
-if grep -q "minikube cp .*minikube:/tmp/gvisor_raw.tar" "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
-   grep -q "tar -xf /tmp/gvisor_raw.tar" "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
-   grep -q "gvisor_sentry" "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" && \
-   ! grep -A 10 "minikube ssh" "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml" | grep -q "tar -xjf"; then
-    assert_test "tasks/01_minikube_gvisor.yml: Uses uncompressed tar archive transfer with gvisor_sentry" 0
+# Regression Test: tasks/01b_minikube_gvisor_node.yml unpacks gVisor on controller with Homebrew PATH and reports real failure diagnostics
+if grep -q "delegate_to: localhost" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "ansible.builtin.get_url:" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "ansible.builtin.unarchive:" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "/opt/homebrew/bin" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "ansible.builtin.copy:" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "gvisor_sentry" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "ansible_failed_result.msg" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml"; then
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Unpacks gVisor on host with gtar PATH, copies native binaries, and reports real errors" 0
 else
-    assert_test "tasks/01_minikube_gvisor.yml: Uses uncompressed tar archive transfer with gvisor_sentry" 1
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Unpacks gVisor on host with gtar PATH, copies native binaries, and reports real errors" 1
 fi
 
 # Regression Test: tasks/02_k8s_stack.yml tests live gVisor pod creation & SandboxWarmPool
@@ -1545,6 +1649,7 @@ REQUIRED_MANIFESTS=(
     "${K8S_DIR}/ansible/tasks/00_host_prep_rocky.yml"
     "${K8S_DIR}/ansible/tasks/00_host_prep_linux_network.yml"
     "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml"
+    "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml"
     "${K8S_DIR}/ansible/tasks/02_k8s_stack.yml"
 )
 
@@ -1644,11 +1749,12 @@ else
     assert_test "Security probes: Dynamic KUBERNETES_SERVICE_HOST resolution missing" 1
 fi
 
-# Verify idempotent /etc/hosts update for control-plane.minikube.internal when Minikube IP changes
-if grep -q "grep -qx.*\${CP_IP} control-plane.minikube.internal" "${K8S_DIR}/ansible/tasks/01_minikube_gvisor.yml"; then
-    assert_test "tasks/01_minikube_gvisor.yml: Idempotent /etc/hosts overwrite on Minikube IP change verified" 0
+# Verify idempotent /etc/hosts update for control-plane.minikube.internal via native lineinfile
+if grep -q "ansible.builtin.lineinfile:" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml" && \
+   grep -q "control-plane" "${K8S_DIR}/ansible/tasks/01b_minikube_gvisor_node.yml"; then
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Idempotent /etc/hosts update via native lineinfile verified" 0
 else
-    assert_test "tasks/01_minikube_gvisor.yml: Idempotent /etc/hosts overwrite missing" 1
+    assert_test "tasks/01b_minikube_gvisor_node.yml: Idempotent /etc/hosts update missing" 1
 fi
 
 # Verify TestWorkflow templates use self-contained content.files (no external GitHub revision: main pinning)
@@ -1832,13 +1938,22 @@ def walk_jinja_strings(obj, fname):
             if k != "when":
                 walk_jinja_strings(v, fname)
 
+def iter_tasks(items):
+    for item in (items or []):
+        if not isinstance(item, dict):
+            continue
+        yield item
+        for section in ("block", "rescue", "always"):
+            if section in item and isinstance(item[section], list):
+                yield from iter_tasks(item[section])
+
 unsafe = ["become_pass", "validate_certs: false", "verify_ssl: false", "insecure: true", "no_log: false"]
 for f in sorted(glob.glob(os.path.join(k8s_dir, "ansible/tasks/*.yml"))):
     raw_orig = open(f).read()
     raw = raw_orig.lower()
     for pat in unsafe:
         assert pat not in raw, f"Unsafe pattern {pat} in {f}"
-    for t in (yaml.safe_load(raw_orig) or []):
+    for t in iter_tasks(yaml.safe_load(raw_orig)):
         walk_jinja_strings(t, f)
         tname = t.get("name", "")
         assert tname, f"Task missing name in {f}"
@@ -1864,10 +1979,17 @@ elif command -v ruby >/dev/null 2>&1; then
       raise "bad play" unless p["name"] && p["hosts"] && !["*", "all"].include?(p["hosts"].to_s) && p.key?("gather_facts") && p.key?("become") && p["become_method"] == "sudo"
       (p["handlers"] || []).each { |h| raise "bad handler" unless h["name"] && h["listen"] }
     end
+    def walk_tasks(items, &blk)
+      (items || []).each do |t|
+        next unless t.is_a?(Hash)
+        blk.call(t)
+        %w[block rescue always].each { |sec| walk_tasks(t[sec], &blk) if t[sec].is_a?(Array) }
+      end
+    end
     Dir.glob(File.join(k8s, "ansible/tasks/*.yml")).sort.each do |f|
       raw = File.read(f).downcase
       ["become_pass", "validate_certs: false", "verify_ssl: false", "insecure: true", "no_log: false"].each { |u| raise u if raw.include?(u) }
-      (YAML.load_file(f) || []).each do |t|
+      walk_tasks(YAML.load_file(f)) do |t|
         raise "missing name" unless t["name"]
         if ["ansible.builtin.shell", "ansible.builtin.command", "shell", "command"].any? { |k| t.key?(k) }
           raise "missing changed_when" unless t.key?("changed_when") || t.dig("args", "creates")

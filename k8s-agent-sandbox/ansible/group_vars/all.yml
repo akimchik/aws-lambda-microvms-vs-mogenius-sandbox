@@ -51,6 +51,22 @@ k8s_configure_network_daemons: "{{ configure_linux_sysctl | bool }}"
 k8s_cni_unmanaged_interfaces: "interface-name:cali*;interface-name:flannel*;interface-name:cni*;interface-name:veth*;interface-name:br-*;interface-name:docker*"
 k8s_pause_image: "registry.k8s.io/pause:3.10"
 
+# Minikube Node SSH, gVisor & containerd Drop-in Controls (zero hardcoding)
+minikube_control_plane_node: "minikube"
+minikube_ssh_user: "docker"
+minikube_ssh_port_fallback: 22
+gvisor_release_base_url: "https://storage.googleapis.com/gvisor/releases/release/latest"
+gvisor_archive_name: "gvisor.tar.bz2"
+gvisor_install_bin_dir: "/usr/bin"
+gvisor_containerd_runtime_type: "io.containerd.runsc.v1"
+gvisor_runtime_class_name: "gvisor"
+gvisor_runtime_handler: "runsc"
+containerd_config_path: "/etc/containerd/config.toml"
+containerd_conf_d_dir: "/etc/containerd/conf.d"
+containerd_gvisor_dropin_name: "10-gvisor-runsc.toml"
+containerd_socket_path: "unix:///run/containerd/containerd.sock"
+kubelet_config_path: "/var/lib/kubelet/config.yaml"
+
 # Chart & Tool Versions (configured to "latest" to pull newest stable releases)
 mogenius_chart_version: "latest"
 testkube_chart_version: "latest"

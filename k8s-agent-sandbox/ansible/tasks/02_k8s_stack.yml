@@ -151,11 +151,11 @@
       name: gvisor-verification-probe
       namespace: default
     spec:
-      runtimeClassName: gvisor
+      runtimeClassName: {{ gvisor_runtime_class_name }}
       restartPolicy: Never
       containers:
         - name: probe
-          image: registry.k8s.io/pause:3.9
+          image: {{ k8s_pause_image }}
     EOF
     if ! kubectl -n default wait --for=condition=Ready pod/gvisor-verification-probe --timeout=60s >/dev/null; then
       echo "=== gVisor Verification Probe Failed! ===" >&2

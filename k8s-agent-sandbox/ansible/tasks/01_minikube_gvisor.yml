@@ -198,185 +198,66 @@
     fi
 
     minikube addons disable gvisor 2>/dev/null || true
-    CP_IP=$(minikube ip)
-    minikube ssh "grep -qx '${CP_IP} control-plane.minikube.internal' /etc/hosts || { { grep -v 'control-plane\.minikube\.internal' /etc/hosts || true; echo '${CP_IP} control-plane.minikube.internal'; } > /tmp/hosts.clean && sudo tee /etc/hosts < /tmp/hosts.clean >/dev/null && rm -f /tmp/hosts.clean; }"
   args:
     executable: /bin/bash
   changed_when: false
   when: not (dry_run_mode | bool)
   tags: [minikube, gvisor]
 
-- name: "[3/8] Reconcile native Google gVisor (runsc), version-aware containerd drop-in (v2/v3 + SystemdCgroup), CRI sync gate & RuntimeClass"
-  ansible.builtin.shell: |
-    set -euo pipefail
-    minikube ssh "sudo rm -f /etc/apt/sources.list.d/*kubic*.list /etc/apt/sources.list.d/*cri-o*.list 2>/dev/null || true"
+- name: "[2/8] Inspect Minikube control-plane Docker SSH port mapping when driver is docker"
+  ansible.builtin.command: "docker port {{ minikube_control_plane_node }} 22/tcp"
+  register: mk_docker_ssh_port
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - not (dry_run_mode | bool)
+    - minikube_driver == 'docker'
+  tags: [minikube, gvisor]
 
-    if ! minikube ssh "/usr/bin/runsc --version >/dev/null 2>&1 && head -c 4 /usr/bin/containerd-shim-runsc-v1 2>/dev/null | grep -q ELF && [ -x /usr/bin/gvisor-bin/gvisor_sentry ]"; then
-      NODE_ARCH=$(minikube ssh "uname -m" 2>/dev/null | tr -d '\r\n')
-      case "$NODE_ARCH" in
-        x86_64|amd64) GVISOR_ARCH="x86_64" ;;
-        aarch64|arm64) GVISOR_ARCH="aarch64" ;;
-        *) GVISOR_ARCH="${NODE_ARCH:-x86_64}" ;;
-      esac
-      URL="https://storage.googleapis.com/gvisor/releases/release/latest/${GVISOR_ARCH}"
-
-      rm -rf /tmp/gvisor_unpack
-      mkdir -p /tmp/gvisor_unpack
-      curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 "${URL}/gvisor.tar.bz2" -o /tmp/gvisor_unpack/gvisor.tar.bz2
-      if command -v bzip2 >/dev/null 2>&1 || tar -tf /tmp/gvisor_unpack/gvisor.tar.bz2 >/dev/null 2>&1; then
-        tar -xjf /tmp/gvisor_unpack/gvisor.tar.bz2 -C /tmp/gvisor_unpack/
-      else
-        python3 -c "import tarfile; tarfile.open('/tmp/gvisor_unpack/gvisor.tar.bz2').extractall('/tmp/gvisor_unpack/')"
-      fi
-      chmod -R a+rx /tmp/gvisor_unpack/
-
-      # Repack as a single uncompressed .tar so minikube cp transfers a regular file and guest tar needs no decompressor
-      tar -cf /tmp/gvisor_raw.tar -C /tmp/gvisor_unpack runsc containerd-shim-runsc-v1 gvisor-bin
-      minikube cp /tmp/gvisor_raw.tar minikube:/tmp/gvisor_raw.tar
-      minikube ssh "sudo rm -rf /usr/bin/gvisor-bin && sudo tar -xf /tmp/gvisor_raw.tar -C /usr/bin/ && sudo chmod -R a+rx /usr/bin/runsc /usr/bin/containerd-shim-runsc-v1 /usr/bin/gvisor-bin && sudo rm -f /tmp/gvisor_raw.tar"
-      rm -rf /tmp/gvisor_unpack /tmp/gvisor_raw.tar
-    fi
-
-    if ! minikube ssh "grep -q 'io.containerd.runsc.v1' /etc/containerd/conf.d/10-gvisor-runsc.toml 2>/dev/null && grep -q 'SystemdCgroup = true' /etc/containerd/conf.d/10-gvisor-runsc.toml 2>/dev/null && grep -q '/etc/containerd/conf.d/\*.toml' /etc/containerd/config.toml 2>/dev/null && ! grep -qE '^disabled_plugins.*\"cri\"' /etc/containerd/config.toml 2>/dev/null && sudo crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null 2>&1"; then
-      cat > /tmp/reconcile_containerd.sh <<'CONTAINERD_EOF'
-    # BEGIN_CONTAINERD_DROPIN_RECONCILE
-    set -euo pipefail
-    CONFIG_PATH="${CONFIG_PATH:-/etc/containerd/config.toml}"
-    CONF_D_DIR="${CONF_D_DIR:-/etc/containerd/conf.d}"
-    DROPIN_PATH="${DROPIN_PATH:-${CONF_D_DIR}/10-gvisor-runsc.toml}"
-    PAUSE_IMAGE="${PAUSE_IMAGE:-registry.k8s.io/pause:3.10}"
-    SUDO_CMD=""
-    if [ "$(id -u)" -ne 0 ] && [ -z "${CONTAINERD_NO_SUDO:-}" ]; then
-      SUDO_CMD="sudo"
-    fi
-
-    $SUDO_CMD mkdir -p "$(dirname "$CONFIG_PATH")" "$CONF_D_DIR"
-    if [ ! -f "$CONFIG_PATH" ]; then
-      containerd config default | $SUDO_CMD tee "$CONFIG_PATH" >/dev/null
-    fi
-
-    CTD_VER_STR=$(containerd --version 2>/dev/null || echo "")
-    CTD_MAJOR=$(printf '%s\n' "$CTD_VER_STR" | grep -oE '(^|[[:space:]])v?[0-9]+\.[0-9]+\.[0-9]+' | head -n1 | tr -d 'v[:space:]' | cut -d. -f1)
-    CTD_MAJOR="${CTD_MAJOR:-1}"
-    CFG_VER=$(awk -F= '/^[[:space:]]*version[[:space:]]*=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "$CONFIG_PATH" 2>/dev/null || echo "")
-
-    TMP_CONFIG="/tmp/config.toml.clean.$$"
-    TMP_DROPIN="/tmp/10-gvisor-runsc.toml.$$"
-
-    # Strip any duplicate inline runsc runtime blocks (delegated to drop-in), strip "cri" from disabled_plugins, and merge/insert top-level imports for conf.d
-    awk -v conf_glob="${CONF_D_DIR}/*.toml" '
-    BEGIN { in_runsc = 0; has_imports = 0; inserted_imports = 0; }
-    /^\[plugins\..*\.containerd\.runtimes\.runsc\]/ { in_runsc = 1; next; }
-    /^\[/ {
-      in_runsc = 0;
-      if (!has_imports && !inserted_imports) {
-        printf "imports = [\"%s\"]\n\n", conf_glob;
-        inserted_imports = 1;
-      }
-    }
-    {
-      if (in_runsc) { next; }
-      if ($0 ~ /^[[:space:]]*disabled_plugins[[:space:]]*=/) {
-        gsub(/"cri"[[:space:]]*,?[[:space:]]*/, "", $0);
-        gsub(/,[[:space:]]*\]/, "]", $0);
-      }
-      if ($0 ~ /^[[:space:]]*imports[[:space:]]*=/) {
-        if (index($0, conf_glob) == 0) {
-          if ($0 ~ /\[[[:space:]]*\]/) {
-            sub(/\[[[:space:]]*\]/, "[\"" conf_glob "\"]", $0);
-          } else {
-            sub(/\]/, ", \"" conf_glob "\"]", $0);
-          }
-        }
-        has_imports = 1;
-      }
-      print;
-    }
-    END {
-      if (!has_imports && !inserted_imports) {
-        printf "\nimports = [\"%s\"]\n", conf_glob;
-      }
-    }
-    ' "$CONFIG_PATH" > "$TMP_CONFIG"
-
-    if [ "${CFG_VER:-}" = "3" ] || { [ -z "${CFG_VER:-}" ] && [ "$CTD_MAJOR" -ge 2 ]; }; then
-      cat > "$TMP_DROPIN" <<TOML_V3
-    # Managed by Ansible: containerd 2.x (config version = 3) with explicit SystemdCgroup = true
-    version = 3
-
-    [plugins.'io.containerd.cri.v1.images'.pinned_images]
-      sandbox = '${PAUSE_IMAGE}'
-
-    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
-      SystemdCgroup = true
-
-    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
-      runtime_type = 'io.containerd.runsc.v1'
-    TOML_V3
-    else
-      cat > "$TMP_DROPIN" <<TOML_V2
-    # Managed by Ansible: containerd 1.x (config version = 2) with explicit SystemdCgroup = true
-    version = 2
-
-    [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
-      SystemdCgroup = true
-
-    [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
-      runtime_type = "io.containerd.runsc.v1"
-    TOML_V2
-    fi
-
-    CONTAINERD_CHANGED=0
-    if ! cmp -s "$CONFIG_PATH" "$TMP_CONFIG"; then
-      $SUDO_CMD mv "$TMP_CONFIG" "$CONFIG_PATH"
-      CONTAINERD_CHANGED=1
-    else
-      rm -f "$TMP_CONFIG"
-    fi
-
-    if [ ! -f "$DROPIN_PATH" ] || ! cmp -s "$DROPIN_PATH" "$TMP_DROPIN"; then
-      $SUDO_CMD mv "$TMP_DROPIN" "$DROPIN_PATH"
-      CONTAINERD_CHANGED=1
-    else
-      rm -f "$TMP_DROPIN"
-    fi
-
-    if [ "$CONTAINERD_CHANGED" -eq 1 ] && [ -z "${SKIP_CONTAINERD_RESTART:-}" ]; then
-      $SUDO_CMD systemctl restart containerd
-    fi
-
-    # Sync Gate 3: Verify CRI readiness against containerd socket before creating RuntimeClass
-    if [ -z "${SKIP_CRICTL_CHECK:-}" ]; then
-      for _ in 1 2 3 4 5 6 7 8 9 10; do
-        if $SUDO_CMD crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null 2>&1; then
-          break
-        fi
-        sleep 1
-      done
-      if ! $SUDO_CMD crictl --runtime-endpoint unix:///run/containerd/containerd.sock version >/dev/null 2>&1; then
-        $SUDO_CMD journalctl -u containerd -n 20 --no-pager >&2 || true
-        exit 1
-      fi
-    fi
-    # END_CONTAINERD_DROPIN_RECONCILE
-    CONTAINERD_EOF
-      TARGET_PAUSE_IMAGE='{{ k8s_pause_image | default("registry.k8s.io/pause:3.10") }}'
-      minikube cp /tmp/reconcile_containerd.sh minikube:/tmp/reconcile_containerd.sh
-      rm -f /tmp/reconcile_containerd.sh
-      minikube ssh "PAUSE_IMAGE='${TARGET_PAUSE_IMAGE}' bash /tmp/reconcile_containerd.sh && sudo rm -f /tmp/reconcile_containerd.sh"
-    fi
-
-    if ! kubectl get runtimeclass gvisor >/dev/null 2>&1; then
-      cat <<EOF | kubectl apply -f - >/dev/null
-    apiVersion: node.k8s.io/v1
-    kind: RuntimeClass
-    metadata:
-      name: gvisor
-    handler: runsc
-    EOF
-    fi
-  args:
-    executable: /bin/bash
-  changed_when: true
+- name: "[2/8] Resolve Minikube control-plane SSH private key path"
+  ansible.builtin.command: "minikube ssh-key -n {{ minikube_control_plane_node }}"
+  register: mk_ssh_key_cmd
+  changed_when: false
+  check_mode: false
   when: not (dry_run_mode | bool)
-  tags: [gvisor]
+  tags: [minikube, gvisor]
+
+- name: "[2/8] Compute Minikube control-plane SSH host and port facts"
+  ansible.builtin.set_fact:
+    mk_ssh_raw: "{{ (mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim }}"
+    mk_ssh_host: >-
+      {{
+        (
+          '127.0.0.1'
+          if (((mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim).split(':')[0] == '0.0.0.0')
+          else ((mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim).split(':')[0]
+        )
+        if (':' in ((mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim))
+        else minikube_ip
+      }}
+    mk_ssh_port: >-
+      {{
+        (((mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim).split(':')[-1] | int)
+        if (':' in ((mk_docker_ssh_port.stdout_lines | default([]) | first | default('', true)) | trim))
+        else (minikube_ssh_port_fallback | default(22) | int)
+      }}
+  when: not (dry_run_mode | bool)
+  tags: [minikube, gvisor]
+
+- name: "[2/8] Register Minikube control-plane node into dynamic Ansible inventory"
+  ansible.builtin.add_host:
+    name: "{{ minikube_control_plane_node }}"
+    groups:
+      - minikube_control_plane
+    ansible_connection: ssh
+    ansible_host: "{{ mk_ssh_host }}"
+    ansible_port: "{{ mk_ssh_port | int }}"
+    ansible_user: "{{ minikube_ssh_user }}"
+    ansible_ssh_private_key_file: "{{ mk_ssh_key_cmd.stdout | trim }}"
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes"
+    ansible_python_interpreter: auto_silent
+    minikube_control_plane_ip: "{{ minikube_ip }}"
+  changed_when: false
+  when: not (dry_run_mode | bool)
+  tags: [minikube, gvisor]
