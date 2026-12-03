@@ -1,0 +1,20 @@
+# Managed by Ansible (01b_minikube_gvisor_node.yml)
+# containerd config schema version = {{ containerd_dropin_version }} | kubelet cgroupDriver = {{ node_kubelet_cgroup_driver }}
+version = {{ containerd_dropin_version }}
+
+{% if (containerd_dropin_version | int) >= 3 %}
+[plugins.'io.containerd.cri.v1.images'.pinned_images]
+  sandbox = '{{ k8s_pause_image }}'
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+  SystemdCgroup = {{ node_systemd_cgroup | bool | lower }}
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runsc]
+  runtime_type = '{{ gvisor_containerd_runtime_type }}'
+{% else %}
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+  SystemdCgroup = {{ node_systemd_cgroup | bool | lower }}
+
+[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runsc]
+  runtime_type = "{{ gvisor_containerd_runtime_type }}"
+{% endif %}

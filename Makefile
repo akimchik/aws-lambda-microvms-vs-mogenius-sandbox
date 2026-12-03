@@ -21,7 +21,7 @@ help:
 	@echo "  --- Cluster Lifecycle & Reconciliation (Heavy VM) ---"
 	@echo "  make cluster         - Full 8-stage reconciler: provisions 2-node Minikube cluster & workloads"
 	@echo "  make status          - Print status of Minikube nodes and cluster pods"
-	@echo "  make clean           - Teardown local Minikube cluster"
+	@echo "  make clean           - Stop and delete all local Minikube cluster profiles & rendered workflows"
 	@echo ""
 	@echo "  --- Testkube Workflows (Requires Live Cluster) ---"
 	@echo "  make test-security   - Run in-guest threat probe + k6 security & tenant isolation audit"
@@ -89,6 +89,7 @@ test-load:
 
 # Teardown local cluster
 clean:
-	@echo "==> Deleting Minikube cluster nodes..."
-	@minikube delete 2>/dev/null || true
+	@echo "==> Stopping and deleting all Minikube cluster profiles..."
+	@minikube stop 2>/dev/null || true
+	@minikube delete --all 2>/dev/null || true
 	@rm -f k8s-agent-sandbox/testkube/test-workflow*.yaml

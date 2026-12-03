@@ -1,0 +1,412 @@
+---
+# ==============================================================================
+# Stage 3 (Native Node Play): Minikube Control-Plane gVisor & containerd Config
+# Executed directly on the Minikube node via native ansible.builtin.ssh.
+# Zero bash/minikube-ssh scripts; 100% native Ansible modules & templates.
+# ==============================================================================
+
+- name: "[3/8 Node] Ensure control-plane.minikube.internal resolves to active Minikube IP in /etc/hosts"
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: 'control-plane\.minikube\.internal$'
+    line: "{{ minikube_control_plane_ip }}\tcontrol-plane.minikube.internal"
+    state: present
+    unsafe_writes: true
+  become: true
+  when: not (dry_run_mode | bool)
+  tags: [minikube, gvisor]
+
+- name: "[3/8 Node] Find legacy kubic or cri-o apt sources on Minikube node"
+  ansible.builtin.find:
+    paths: /etc/apt/sources.list.d
+    patterns:
+      - "*kubic*.list"
+      - "*cri-o*.list"
+  register: legacy_apt_lists
+  failed_when: false
+  check_mode: false
+  tags: [gvisor]
+
+- name: "[3/8 Node] Remove legacy kubic or cri-o apt sources if present"
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ legacy_apt_lists.files | default([]) }}"
+  become: true
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Audit existing gVisor binaries and companion sentry on Minikube node"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ gvisor_install_bin_dir }}/runsc"
+    - "{{ gvisor_install_bin_dir }}/containerd-shim-runsc-v1"
+    - "{{ gvisor_install_bin_dir }}/gvisor-bin/gvisor_sentry"
+  register: gvisor_bin_stats
+  check_mode: false
+  tags: [gvisor]
+
+- name: "[3/8 Node] Resolve gVisor release architecture, URL, and install requirement"
+  ansible.builtin.set_fact:
+    gvisor_node_arch: "{{ 'aarch64' if ansible_facts['architecture'] in ['arm64', 'aarch64'] else 'x86_64' }}"
+    gvisor_release_url: "{{ gvisor_release_base_url }}/{{ 'aarch64' if ansible_facts['architecture'] in ['arm64', 'aarch64'] else 'x86_64' }}/{{ gvisor_archive_name }}"
+    gvisor_needs_install: >-
+      {{
+        (gvisor_bin_stats.results | selectattr('stat.exists', 'equalto', true) | list | length) != 3 or
+        (gvisor_bin_stats.results | selectattr('stat.executable', 'equalto', true) | list | length) != 3
+      }}
+  tags: [gvisor]
+
+- name: "[3/8 Node] Download and unpack gVisor on host, then transfer native ELF binaries to node"
+  when:
+    - gvisor_needs_install | bool
+    - not (dry_run_mode | bool)
+  tags: [gvisor]
+  block:
+    - name: "[3/8 Node] Create temporary unpack directory on Ansible controller"
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: gvisor_unpack_
+      delegate_to: localhost
+      become: false
+      register: gvisor_host_tmpdir
+
+    - name: "[3/8 Node] Download multi-arch gVisor release archive on controller"
+      ansible.builtin.get_url:
+        url: "{{ gvisor_release_url }}"
+        dest: "{{ gvisor_host_tmpdir.path }}/{{ gvisor_archive_name }}"
+        mode: "0644"
+        timeout: 300
+      delegate_to: localhost
+      become: false
+
+    - name: "[3/8 Node] Unpack gVisor archive on controller (zero guest decompressor assumptions)"
+      ansible.builtin.unarchive:
+        src: "{{ gvisor_host_tmpdir.path }}/{{ gvisor_archive_name }}"
+        dest: "{{ gvisor_host_tmpdir.path }}"
+        remote_src: true
+      environment:
+        PATH: "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:{{ lookup('env', 'PATH') }}"
+      delegate_to: localhost
+      become: false
+
+    - name: "[3/8 Node] Remove stale gvisor-bin companion directory before transfer"
+      ansible.builtin.file:
+        path: "{{ gvisor_install_bin_dir }}/gvisor-bin"
+        state: absent
+      become: true
+
+    - name: "[3/8 Node] Transfer runsc and containerd-shim-runsc-v1 binaries to Minikube node"
+      ansible.builtin.copy:
+        src: "{{ gvisor_host_tmpdir.path }}/{{ item }}"
+        dest: "{{ gvisor_install_bin_dir }}/{{ item }}"
+        mode: "0755"
+      loop:
+        - runsc
+        - containerd-shim-runsc-v1
+      become: true
+
+    - name: "[3/8 Node] Transfer gvisor-bin companion directory (gvisor_sentry) to Minikube node"
+      ansible.builtin.copy:
+        src: "{{ gvisor_host_tmpdir.path }}/gvisor-bin"
+        dest: "{{ gvisor_install_bin_dir }}/"
+        mode: "0755"
+        directory_mode: "0755"
+      become: true
+  rescue:
+    - name: "[3/8 Node] Fail with actionable diagnostics on gVisor download or transfer error"
+      ansible.builtin.fail:
+        msg: >-
+          [STAGE 3 BLOCKED] Task '{{ ansible_failed_task.name | default('unknown') }}' failed while provisioning
+          gVisor from '{{ gvisor_release_url }}': {{ ansible_failed_result.msg | default('unknown error') }}.
+          Common causes: (1) HTTP_PROXY/HTTPS_PROXY blocking 'storage.googleapis.com' (unset proxy vars or whitelist host),
+          or (2) missing GNU tar ('gtar') on macOS controller (ensure 'brew install gnu-tar' ran via preflight).
+  always:
+    - name: "[3/8 Node] Clean up temporary gVisor unpack directory on controller"
+      ansible.builtin.file:
+        path: "{{ gvisor_host_tmpdir.path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      when: gvisor_host_tmpdir is defined and gvisor_host_tmpdir.path is defined
+
+- name: "[3/8 Node] Verify runsc binary version on Minikube node"
+  ansible.builtin.command: "{{ gvisor_install_bin_dir }}/runsc --version"
+  register: runsc_ver_check
+  changed_when: false
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Inspect kubelet configuration file for active cgroupDriver"
+  ansible.builtin.stat:
+    path: "{{ kubelet_config_path }}"
+  become: true
+  register: kubelet_cfg_stat
+  check_mode: false
+  tags: [gvisor]
+
+- name: "[3/8 Node] Read kubelet configuration natively via slurp"
+  ansible.builtin.slurp:
+    src: "{{ kubelet_config_path }}"
+  become: true
+  register: kubelet_cfg_raw
+  check_mode: false
+  when: kubelet_cfg_stat.stat.exists | default(false)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Resolve SystemdCgroup parity from kubelet cgroupDriver"
+  ansible.builtin.set_fact:
+    node_kubelet_cgroup_driver: >-
+      {{
+        ((kubelet_cfg_raw.content | b64decode | from_yaml).get('cgroupDriver', 'systemd') | default('systemd', true))
+        if (kubelet_cfg_stat.stat.exists | default(false))
+        else 'systemd'
+      }}
+    node_systemd_cgroup: >-
+      {{
+        (
+          ((kubelet_cfg_raw.content | b64decode | from_yaml).get('cgroupDriver', 'systemd') | default('systemd', true))
+          if (kubelet_cfg_stat.stat.exists | default(false))
+          else 'systemd'
+        ) == 'systemd'
+      }}
+  tags: [gvisor]
+
+- name: "[3/8 Node] Report detected kubelet cgroupDriver and target SystemdCgroup"
+  ansible.builtin.debug:
+    msg: "Minikube node kubelet cgroupDriver={{ node_kubelet_cgroup_driver }} -> containerd SystemdCgroup={{ node_systemd_cgroup | bool | lower }}"
+  tags: [gvisor]
+
+- name: "[3/8 Node] Ensure containerd drop-in directory exists"
+  ansible.builtin.file:
+    path: "{{ containerd_conf_d_dir }}"
+    state: directory
+    mode: "0755"
+  become: true
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Check if main containerd configuration file exists"
+  ansible.builtin.stat:
+    path: "{{ containerd_config_path }}"
+  register: containerd_cfg_stat
+  check_mode: false
+  tags: [gvisor]
+
+- name: "[3/8 Node] Generate default containerd configuration when missing"
+  ansible.builtin.command: containerd config default
+  register: containerd_default_cfg
+  changed_when: false
+  when:
+    - not (containerd_cfg_stat.stat.exists | default(false))
+    - not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Write initial containerd configuration when missing"
+  ansible.builtin.copy:
+    dest: "{{ containerd_config_path }}"
+    content: "{{ containerd_default_cfg.stdout }}\n"
+    mode: "0644"
+  become: true
+  notify: Restart containerd
+  when:
+    - not (containerd_cfg_stat.stat.exists | default(false))
+    - not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Query installed containerd binary version"
+  ansible.builtin.command: containerd --version
+  register: containerd_ver_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: [gvisor]
+
+- name: "[3/8 Node] Read main containerd configuration natively via slurp"
+  ansible.builtin.slurp:
+    src: "{{ containerd_config_path }}"
+  become: true
+  register: containerd_cfg_raw
+  check_mode: false
+  when: (containerd_cfg_stat.stat.exists | default(false)) or not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Compute containerd drop-in schema version and top-level imports status"
+  ansible.builtin.set_fact:
+    containerd_cfg_text: "{{ containerd_cfg_raw.content | default('') | b64decode }}"
+    containerd_major_version: "{{ ((containerd_ver_cmd.stdout | default('1.0.0', true) | regex_search('v?[0-9]+[.][0-9]+[.][0-9]+') | default('1.0.0', true)) | replace('v', '')).split('.')[0] | int }}"
+    containerd_config_version: "{{ ((containerd_cfg_raw.content | default('') | b64decode).splitlines() | map('trim') | select('match', '^version[ ]*=[ ]*[0-9]+$') | list | first | default('', true)) | replace('version', '') | replace('=', '') | trim }}"
+    containerd_imports_glob: "{{ containerd_conf_d_dir }}/*.toml"
+    containerd_has_table_headers: >-
+      {%- set ns = namespace(seen=false) -%}
+      {%- for line in (containerd_cfg_raw.content | default('') | b64decode).splitlines() -%}
+        {%- if line.lstrip().startswith('[') -%}
+          {%- set ns.seen = true -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.seen }}
+    containerd_has_imports_key: >-
+      {%- set ns = namespace(seen_table=false, has_imports=false) -%}
+      {%- for line in (containerd_cfg_raw.content | default('') | b64decode).splitlines() -%}
+        {%- if not ns.seen_table and line.lstrip().startswith('[') -%}
+          {%- set ns.seen_table = true -%}
+        {%- elif not ns.seen_table and ((line | trim) is match('^imports[ ]*=')) -%}
+          {%- set ns.has_imports = true -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.has_imports }}
+    containerd_has_conf_d_import: >-
+      {%- set ns = namespace(seen_table=false, has_imports=false, has_conf_d=false) -%}
+      {%- set glob_val = containerd_conf_d_dir ~ '/*.toml' -%}
+      {%- for line in (containerd_cfg_raw.content | default('') | b64decode).splitlines() -%}
+        {%- if not ns.seen_table and line.lstrip().startswith('[') -%}
+          {%- set ns.seen_table = true -%}
+        {%- elif not ns.seen_table -%}
+          {%- if (line | trim) is match('^imports[ ]*=') -%}
+            {%- set ns.has_imports = true -%}
+          {%- endif -%}
+          {%- if not (line | trim).startswith('#') and (glob_val in line) -%}
+            {%- set ns.has_conf_d = true -%}
+          {%- endif -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.has_imports and ns.has_conf_d }}
+    containerd_has_empty_imports: >-
+      {%- set ns = namespace(seen_table=false, has_empty=false) -%}
+      {%- for line in (containerd_cfg_raw.content | default('') | b64decode).splitlines() -%}
+        {%- if not ns.seen_table and line.lstrip().startswith('[') -%}
+          {%- set ns.seen_table = true -%}
+        {%- elif not ns.seen_table and ((line | trim | replace(' ', '')).startswith('imports=[]')) -%}
+          {%- set ns.has_empty = true -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ ns.has_empty }}
+  tags: [gvisor]
+
+- name: "[3/8 Node] Evaluate containerd drop-in version"
+  ansible.builtin.set_fact:
+    containerd_dropin_version: "{{ 3 if (containerd_config_version == '3' or (containerd_config_version == '' and (containerd_major_version | int) >= 2)) else 2 }}"
+  tags: [gvisor]
+
+- name: "[3/8 Node] Remove 'cri' from disabled_plugins in containerd config.toml"
+  ansible.builtin.replace:
+    path: "{{ containerd_config_path }}"
+    regexp: '^([ \t]*disabled_plugins[ \t]*=[ \t]*\[[^\n\]]*?)(?:,[ \t]*["'']cri["'']|["'']cri["''][ \t]*,?[ \t]*)'
+    replace: '\1'
+  become: true
+  notify: Restart containerd
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Remove inline runsc runtime stanzas from containerd config.toml (delegated to conf.d drop-in)"
+  ansible.builtin.replace:
+    path: "{{ containerd_config_path }}"
+    regexp: '(?m)^[ \t]*\[plugins\.[^\n]*\.containerd\.runtimes\.runsc(?:\.[^\]]+)?\]\n(?:(?![ \t]*\[)[^\n]*\n?)*'
+    replace: ""
+  become: true
+  notify: Restart containerd
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Insert top-level imports for conf.d before first TOML table when missing"
+  ansible.builtin.lineinfile:
+    path: "{{ containerd_config_path }}"
+    line: 'imports = ["{{ containerd_imports_glob }}"]'
+    insertbefore: '^[ \t]*\['
+    firstmatch: true
+    state: present
+  become: true
+  notify: Restart containerd
+  when:
+    - not (dry_run_mode | bool)
+    - not (containerd_has_imports_key | bool)
+    - containerd_has_table_headers | bool
+  tags: [gvisor]
+
+- name: "[3/8 Node] Append top-level imports for conf.d when config.toml has no table headers"
+  ansible.builtin.lineinfile:
+    path: "{{ containerd_config_path }}"
+    line: 'imports = ["{{ containerd_imports_glob }}"]'
+    insertafter: EOF
+    state: present
+  become: true
+  notify: Restart containerd
+  when:
+    - not (dry_run_mode | bool)
+    - not (containerd_has_imports_key | bool)
+    - not (containerd_has_table_headers | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Populate empty top-level imports list with conf.d glob"
+  ansible.builtin.replace:
+    path: "{{ containerd_config_path }}"
+    regexp: '^([ \t]*imports[ \t]*=[ \t]*)\[[ \t]*\]'
+    replace: '\1["{{ containerd_imports_glob }}"]'
+  become: true
+  notify: Restart containerd
+  when:
+    - not (dry_run_mode | bool)
+    - containerd_has_imports_key | bool
+    - not (containerd_has_conf_d_import | bool)
+    - containerd_has_empty_imports | bool
+  tags: [gvisor]
+
+- name: "[3/8 Node] Merge conf.d glob into existing top-level imports list"
+  ansible.builtin.replace:
+    path: "{{ containerd_config_path }}"
+    regexp: '^([ \t]*imports[ \t]*=[ \t]*\[)'
+    replace: '\1"{{ containerd_imports_glob }}", '
+  become: true
+  notify: Restart containerd
+  when:
+    - not (dry_run_mode | bool)
+    - containerd_has_imports_key | bool
+    - not (containerd_has_conf_d_import | bool)
+    - not (containerd_has_empty_imports | bool)
+  tags: [gvisor]
+
+- name: "[3/8 Node] Render version-aware gVisor & SystemdCgroup drop-in via Jinja2 template"
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/../templates/10-gvisor-runsc.toml.j2"
+    dest: "{{ containerd_conf_d_dir }}/{{ containerd_gvisor_dropin_name }}"
+    mode: "0644"
+  become: true
+  notify: Restart containerd
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[Sync Gate 3] Flush containerd restart handler before CRI & config dump verification"
+  ansible.builtin.meta: flush_handlers
+  tags: [always, gvisor]
+
+- name: "[Sync Gate 3] Verify containerd CRI socket readiness via crictl"
+  ansible.builtin.command: "crictl --runtime-endpoint {{ containerd_socket_path }} version"
+  become: true
+  register: crictl_ready
+  changed_when: false
+  retries: 10
+  delay: 1
+  until: crictl_ready.rc == 0
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[Sync Gate 3] Dump merged containerd runtime configuration"
+  ansible.builtin.command: containerd config dump
+  become: true
+  register: containerd_dump
+  changed_when: false
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]
+
+- name: "[Sync Gate 3] Assert CRI health, gVisor runsc registration, and SystemdCgroup parity"
+  ansible.builtin.assert:
+    that:
+      - crictl_ready.rc == 0
+      - gvisor_containerd_runtime_type in containerd_dump.stdout
+      - ('SystemdCgroup = ' ~ (node_systemd_cgroup | bool | lower)) in containerd_dump.stdout
+    fail_msg: >-
+      [SYNC GATE 3 FAILED] containerd merged config did not retain '{{ gvisor_containerd_runtime_type }}' or
+      'SystemdCgroup = {{ node_systemd_cgroup | bool | lower }}' (kubelet cgroupDriver={{ node_kubelet_cgroup_driver }}).
+  when: not (dry_run_mode | bool)
+  tags: [gvisor]

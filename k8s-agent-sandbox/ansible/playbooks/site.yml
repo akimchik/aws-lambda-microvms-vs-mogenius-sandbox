@@ -1,15 +1,120 @@
 ---
 - name: Provision & Reconcile Multi-OS 2-Node Kubernetes Agent Sandbox Platform (gVisor + mogenius + Testkube)
-  hosts: all
+  hosts: "{{ target_hosts | default('local') }}"
+  become: false
+  become_method: sudo
   gather_facts: true
+  handlers:
+    - name: Reload systemd daemon
+      listen: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+      become: "{{ ansible_facts['user_id'] != 'root' }}"
+      failed_when: false
+
+    - name: Re-exec systemd manager
+      listen: Re-exec systemd manager
+      ansible.builtin.command: systemctl daemon-reexec
+      become: "{{ ansible_facts['user_id'] != 'root' }}"
+      changed_when: true
+      failed_when: false
+
+    - name: Restart systemd-networkd
+      listen: Restart systemd-networkd
+      ansible.builtin.systemd:
+        name: systemd-networkd
+        state: restarted
+      become: "{{ ansible_facts['user_id'] != 'root' }}"
+      failed_when: false
+
+    - name: Reload NetworkManager
+      listen: Reload NetworkManager
+      ansible.builtin.systemd:
+        name: NetworkManager
+        state: reloaded
+      become: "{{ ansible_facts['user_id'] != 'root' }}"
+      failed_when: false
+
+    - name: Restart Docker daemon
+      listen: Restart Docker daemon
+      ansible.builtin.systemd:
+        name: docker
+        enabled: true
+        state: restarted
+      become: "{{ ansible_facts['user_id'] != 'root' }}"
+      ignore_errors: "{{ preflight_only_mode | default(false) | bool }}"
+      when: ansible_facts['service_mgr'] == 'systemd'
+
   tasks:
     - name: "[Stage 0] Host OS, Kernel Sysctl & Toolchain Preparation"
       ansible.builtin.import_tasks: ../tasks/00_host_prep.yml
       tags: [preflight, host-prep]
 
-    - name: "[Stages 1-3] Minikube Multi-Node Topology, Memory Clamping & gVisor Runtime"
+    - name: "[Sync Gate 2] Flush all Stage 0 handlers before entering Minikube/containerd"
+      ansible.builtin.meta: flush_handlers
+      tags: [always, preflight, minikube, gvisor]
+
+    - name: "[Sync Gate 2] Refresh live host facts after Stage 0 host & network preparation"
+      ansible.builtin.setup:
+      when:
+        - ansible_facts['system'] == 'Linux'
+        - not (dry_run_mode | bool)
+        - not (preflight_only_mode | default(false) | bool)
+      tags: [minikube, gvisor]
+
+    - name: "[Stages 1-2] Minikube Multi-Node Topology, Memory Clamping & Dynamic Node Registration"
       ansible.builtin.import_tasks: ../tasks/01_minikube_gvisor.yml
       tags: [minikube, gvisor]
+
+- name: Configure Minikube Control-Plane Node (gVisor Binaries, containerd Drop-In & CRI Sync Gate)
+  hosts: minikube_control_plane
+  become: false
+  become_method: sudo
+  gather_facts: true
+  handlers:
+    - name: Restart containerd
+      listen: Restart containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+      become: true
+      when: ansible_facts['service_mgr'] == 'systemd'
+
+  tasks:
+    - name: "[Stage 3 Node] Native gVisor, containerd Drop-In & Sync Gate 3 Reconciliation"
+      ansible.builtin.import_tasks: ../tasks/01b_minikube_gvisor_node.yml
+      tags: [minikube, gvisor]
+
+- name: Reconcile Kubernetes RuntimeClass, Ingress, Observability, Sandbox Stack & Endpoint Verification
+  hosts: "{{ target_hosts | default('local') }}"
+  become: false
+  become_method: sudo
+  gather_facts: false
+  tasks:
+    - name: "[3/8] Check if Kubernetes RuntimeClass '{{ gvisor_runtime_class_name }}' exists"
+      ansible.builtin.command: "kubectl get runtimeclass {{ gvisor_runtime_class_name }}"
+      register: runtimeclass_check
+      changed_when: false
+      failed_when: false
+      when: not (dry_run_mode | bool)
+      tags: [gvisor]
+
+    - name: "[3/8] Create Kubernetes RuntimeClass '{{ gvisor_runtime_class_name }}' ({{ gvisor_runtime_handler }})"
+      ansible.builtin.shell: |
+        cat <<'EOF' | kubectl apply -f - >/dev/null
+        apiVersion: node.k8s.io/v1
+        kind: RuntimeClass
+        metadata:
+          name: {{ gvisor_runtime_class_name }}
+        handler: {{ gvisor_runtime_handler }}
+        EOF
+      args:
+        executable: /bin/bash
+      changed_when: true
+      when:
+        - not (dry_run_mode | bool)
+        - runtimeclass_check.rc is defined and runtimeclass_check.rc != 0
+      tags: [gvisor]
 
     - name: "[Stages 4-8] Ingress, Observability, mogenius Sandbox, Egress Broker, Testkube & Endpoint Verification"
       ansible.builtin.import_tasks: ../tasks/02_k8s_stack.yml
